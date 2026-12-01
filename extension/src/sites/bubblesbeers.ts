@@ -75,6 +75,8 @@ const SLUG_OVERRIDES: Readonly<Record<string, { brewery?: string; name?: string;
   // Untappd bid 5292594: Oso Brew Co — Mesa (Table Beer).
   // Missing from server catalog; fuzzy search on "Mesa" incorrectly matches "Ménage À Trois" (bid 5019595).
   // Skipped deliberately to avoid showing a false positive badge.
+  // TEMPORARY: the defect is the server's fuzzy match (#1014). Remove this entry once
+  // #1014 is closed, or Mesa never matches on this shop.
   'oso-brew-co-mesa-table-beer': {
     skip: true,
   },
