@@ -1,7 +1,7 @@
 # Адаптер браузерного розширення для Bubbles Beers (`bubblesbeers.com`)
 
 Дата: 2026-11-26
-Статус: чекає на затвердження
+Статус: затверджено мерджем PR #1003
 Spec-review: codex/gpt-6.1-sol @ 2ba66b6 (author: agy) — 3 findings: 3 fixed, 0 rejected
 
 ## Для власника
