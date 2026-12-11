@@ -25,6 +25,13 @@ export interface VerdictFile {
   issue: number;
   probed_at: string;
   verdicts: Verdict[];
+  /**
+   * The commit (40 hex) of the code that probed this file; null when that code did not know its
+   * own revision. Absent in files written by scripts/adjudicate-runner.ts and by older releases.
+   * The data-agent's `apply` refuses a file whose revision is not the one it runs now: a verdict
+   * measured by one matcher must not be applied after another one was deployed.
+   */
+  code_revision?: string | null;
 }
 
 // #576: проба або ціла, або її немає. Часткового результату не буває — тому ніякого
@@ -79,7 +86,43 @@ export interface ProbeDeps {
   sleep?: (ms: number) => Promise<void>;
   sleepMs?: number;
   limit?: number;
+  // Лише рядки з `beer_id > afterBeerId` (курсор сторінки data-agent-а); undefined — як завжди.
+  afterBeerId?: number;
+  // Питається перед кожним рядком, який піде в лукап (не перед `already_marked` — той нічого не
+  // коштує). `false` — ітерація зупиняється: недосягнуті рядки просто відсутні у файлі, а
+  // закривна канарка біжить як завжди. Без хука — як завжди.
+  beforeRow?: () => boolean;
   now?: () => Date;
+}
+
+// Які рядки issue проба бере: одне джерело для запиту проби й для `countIssueRows`, щоб
+// лічильник і проба не розійшлися. Без курсора текст запиту побайтово той самий, що й до нього.
+function issueRowsFilter(issueNumber: number, afterBeerId: number | undefined): { sql: string; params: number[] } {
+  const base = `FROM enrich_failures ef JOIN beers b ON b.id = ef.beer_id
+        WHERE ef.issue_number = ?
+          AND ef.retired_at IS NULL
+          AND b.untappd_id IS NULL`;
+  return afterBeerId === undefined
+    ? { sql: base, params: [issueNumber] }
+    : { sql: `${base}\n          AND b.id > ?`, params: [issueNumber, afterBeerId] };
+}
+
+/** Скільки рядків issue проба взяла б без `limit` (з тим самим курсором). Лише читає. */
+export function countIssueRows(db: DB, issueNumber: number, afterBeerId?: number): number {
+  const { sql, params } = issueRowsFilter(issueNumber, afterBeerId);
+  return (db.prepare(`SELECT COUNT(*) AS n ${sql}`).get(...params) as { n: number }).n;
+}
+
+/**
+ * The rows the probe would take (no cursor), ascending by beer id, each with whether it carries an
+ * `unrescued` marker. Lies on the same filter as the probe and `countIssueRows`. Only reads.
+ */
+export function listIssueRowMarkers(db: DB, issueNumber: number): { beerId: number; marked: boolean }[] {
+  const { sql, params } = issueRowsFilter(issueNumber, undefined);
+  const rows = db
+    .prepare(`SELECT b.id AS beerId, ef.unrescued_at IS NOT NULL AS marked ${sql} ORDER BY b.id`)
+    .all(...params) as { beerId: number; marked: number }[];
+  return rows.map((r) => ({ beerId: r.beerId, marked: r.marked === 1 }));
 }
 
 // #576: a throwing canary must read as a FAILED canary, not as a crash. A rotated key raises
@@ -115,17 +158,15 @@ export async function probeIssueRows(
     return { status: 'canary_failed', at: 'before' };
   }
 
+  const filter = issueRowsFilter(issueNumber, deps.afterBeerId);
   const rows = deps.db
     .prepare(
       `SELECT b.id, b.brewery, b.name, b.abv, b.untappd_lookup_at, b.untappd_lookup_count,
               b.rearm_count, ef.unrescued_at, ef.real_failure_count
-         FROM enrich_failures ef JOIN beers b ON b.id = ef.beer_id
-        WHERE ef.issue_number = ?
-          AND ef.retired_at IS NULL
-          AND b.untappd_id IS NULL
+         ${filter.sql}
         ORDER BY b.id`,
     )
-    .all(issueNumber) as {
+    .all(...filter.params) as {
       id: number; brewery: string; name: string; abv: number | null;
       untappd_lookup_at: string | null; untappd_lookup_count: number; rearm_count: number;
       unrescued_at: string | null; real_failure_count: number;
@@ -146,6 +187,7 @@ export async function probeIssueRows(
       verdicts.push({ ...base, verdict: 'already_marked' });
       continue;
     }
+    if (deps.beforeRow !== undefined && !deps.beforeRow()) break;
     const outcome = await deps.lookup({ brewery: row.brewery, name: row.name, abv: row.abv });
     await sleep(sleepMs);
     if (outcome.kind === 'matched') {

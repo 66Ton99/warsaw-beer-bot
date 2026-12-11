@@ -9,7 +9,7 @@ import {
 } from '../storage/enrich_failures';
 import { getJobState, setJobState } from '../storage/job_state';
 import { isCircuitOpen } from '../domain/untappd-circuit';
-import { probeIssueRows } from './adjudicate-issue-rows';
+import { countIssueRows, listIssueRowMarkers, probeIssueRows, type ProbeOutcome } from './adjudicate-issue-rows';
 
 const log = pino({ level: 'silent' });
 
@@ -253,5 +253,174 @@ describe('probeIssueRows', () => {
     const lookup = async () => ({ kind: 'blocked' as const, searchUrl: 'u' });
     const out = await probeIssueRows({ db, log, lookup, canary: okCanary }, 576);
     expect(out.status === 'ok' && out.file.verdicts[0].verdict).toBe('inconclusive');
+  });
+});
+
+// Harness B: the data-agent pages an issue by a `beer_id` cursor. Additive: without `afterBeerId`
+// the probe prepares the very query it always did.
+describe('probeIssueRows with afterBeerId, and countIssueRows', () => {
+  // No branch: an outcome other than `ok` has no file, and reading it fails the test.
+  const idsOf = (out: ProbeOutcome) => (out as Extract<ProbeOutcome, { status: 'ok' }>).file.verdicts.map((v) => v.beer_id);
+  const noSleep = async () => {};
+
+  it('without afterBeerId prepares the row query byte for byte as before', async () => {
+    const db = fresh();
+    orphanWithIssue(db, 1, 576);
+    const prepare = vi.spyOn(db, 'prepare');
+    await probeIssueRows({ db, log, lookup: notFound, canary: okCanary, sleep: noSleep }, 576);
+    expect(prepare.mock.calls.map((c) => c[0])).toEqual([
+      `SELECT b.id, b.brewery, b.name, b.abv, b.untappd_lookup_at, b.untappd_lookup_count,
+              b.rearm_count, ef.unrescued_at, ef.real_failure_count
+         FROM enrich_failures ef JOIN beers b ON b.id = ef.beer_id
+        WHERE ef.issue_number = ?
+          AND ef.retired_at IS NULL
+          AND b.untappd_id IS NULL
+        ORDER BY b.id`,
+    ]);
+  });
+
+  it('with the first row\'s id probes only the rows after it', async () => {
+    const db = fresh();
+    for (const id of [1, 2, 3]) orphanWithIssue(db, id, 576);
+    const lookup = vi.fn(notFound);
+    const out = await probeIssueRows({ db, log, lookup, canary: okCanary, sleep: noSleep, afterBeerId: 1 }, 576);
+    expect({ status: out.status, ids: idsOf(out), lookups: lookup.mock.calls.length })
+      .toEqual({ status: 'ok', ids: [2, 3], lookups: 2 });
+  });
+
+  it('with the last row\'s id: an ok run with an empty verdict file, as for an issue with no rows', async () => {
+    const db = fresh();
+    for (const id of [1, 2, 3]) orphanWithIssue(db, id, 576);
+    const lookup = vi.fn(notFound);
+    const out = await probeIssueRows(
+      { db, log, lookup, canary: okCanary, sleep: noSleep, afterBeerId: 3, now: () => new Date('2026-12-01T09:00:00Z') }, 576,
+    );
+    expect({ out, lookups: lookup.mock.calls.length }).toEqual({
+      out: { status: 'ok', file: { issue: 576, probed_at: '2026-12-01T09:00:00.000Z', verdicts: [] } },
+      lookups: 0,
+    });
+  });
+
+  it('the cursor and the limit combine: after the first row, a limit of 1 takes the second', async () => {
+    const db = fresh();
+    for (const id of [1, 2, 3]) orphanWithIssue(db, id, 576);
+    const out = await probeIssueRows({ db, log, lookup: notFound, canary: okCanary, sleep: noSleep, afterBeerId: 1, limit: 1 }, 576);
+    expect(idsOf(out)).toEqual([2]);
+  });
+
+  // Rows 1-4 on issue 576 and 5 on 577; 1 retired, 3 matched: the probe takes 2 and 4.
+  function mixed() {
+    const db = fresh();
+    for (const id of [1, 2, 3, 4]) orphanWithIssue(db, id, 576);
+    orphanWithIssue(db, 5, 577);
+    expect(retireEnrichFailure(db, 1, 'resolved by a shipped fix', '2026-08-05T00:00:00Z')).toBe(true);
+    db.prepare('UPDATE beers SET untappd_id = ? WHERE id = 3').run(999576);
+    return db;
+  }
+
+  it.each([
+    ['no cursor', undefined, 2],
+    ['a cursor before every row', 0, 2],
+    ['a cursor on a probed row', 2, 1],
+    ['a cursor on a matched row', 3, 1],
+    ['a cursor on the last row', 4, 0],
+  ])('countIssueRows with %s counts the rows the probe takes', (_label, after, count) => {
+    expect(countIssueRows(mixed(), 576, after)).toBe(count);
+  });
+
+  it.each([
+    ['no cursor', undefined, [2, 4]],
+    ['a cursor on a probed row', 2, [4]],
+    ['a cursor on the last row', 4, []],
+  ])('the probe with %s takes exactly the rows counted', async (_label, after, ids) => {
+    const out = await probeIssueRows({ db: mixed(), log, lookup: notFound, canary: okCanary, sleep: noSleep, afterBeerId: after }, 576);
+    expect(idsOf(out)).toEqual(ids);
+  });
+
+  it('countIssueRows counts only the named issue', () => {
+    expect(countIssueRows(mixed(), 577)).toBe(1);
+  });
+
+  // Harness C: replay:issue reads which of the probe's rows carry a marker through the probe's own filter.
+  it('listIssueRowMarkers lists exactly the rows the probe takes, ascending, with their unrescued marker', () => {
+    const db = mixed();
+    orphanWithIssue(db, 6, 576);
+    expect(markUnrescued(db, 4, 576, '2026-08-06T00:00:00Z')).toBe(true);
+    // A marker on a row the probe does not take (retired) must not appear.
+    expect(markUnrescued(db, 1, 576, '2026-08-06T00:00:00Z')).toBe(true);
+    expect(listIssueRowMarkers(db, 576)).toEqual([
+      { beerId: 2, marked: false }, { beerId: 4, marked: true }, { beerId: 6, marked: false },
+    ]);
+  });
+
+  it('listIssueRowMarkers of an issue with no rows is empty', () => {
+    expect(listIssueRowMarkers(mixed(), 999)).toEqual([]);
+  });
+});
+
+// Harness B fix round 1: the data-agent stops a run while the closing canary can still be paid for.
+describe('probeIssueRows with beforeRow', () => {
+  const noSleep = async () => {};
+  const NOW = () => new Date('2026-12-01T09:00:00Z');
+  const verdictsOf = (out: ProbeOutcome) =>
+    (out as Extract<ProbeOutcome, { status: 'ok' }>).file.verdicts.map((v) => [v.beer_id, v.verdict]);
+  function threeRows(then: (db: ReturnType<typeof fresh>) => void = () => {}) {
+    const db = fresh();
+    for (const id of [1, 2, 3]) orphanWithIssue(db, id, 576);
+    then(db);
+    return db;
+  }
+
+  it('without the hook every row is probed, as before', async () => {
+    const lookup = vi.fn(notFound);
+    const out = await probeIssueRows({ db: threeRows(), log, lookup, canary: okCanary, sleep: noSleep, now: NOW }, 576);
+    expect({ verdicts: verdictsOf(out), lookups: lookup.mock.calls.length })
+      .toEqual({ verdicts: [[1, 'unrescued'], [2, 'unrescued'], [3, 'unrescued']], lookups: 3 });
+  });
+
+  it('a hook that answers false before the second row stops there; the closing canary still runs', async () => {
+    const lookup = vi.fn(notFound);
+    const canary = vi.fn(okCanary);
+    const beforeRow = vi.fn(() => false).mockReturnValueOnce(true);
+    const out = await probeIssueRows({ db: threeRows(), log, lookup, canary, beforeRow, sleep: noSleep, now: NOW }, 576);
+    expect({
+      status: out.status, verdicts: verdictsOf(out), lookups: lookup.mock.calls.length,
+      hookCalls: beforeRow.mock.calls.length, canaries: canary.mock.calls.length,
+    }).toEqual({ status: 'ok', verdicts: [[1, 'unrescued']], lookups: 1, hookCalls: 2, canaries: 2 });
+  });
+
+  it('a stop before the first row is an ok run with an empty file', async () => {
+    const lookup = vi.fn(notFound);
+    const out = await probeIssueRows(
+      { db: threeRows(), log, lookup, canary: okCanary, beforeRow: () => false, sleep: noSleep, now: NOW }, 576,
+    );
+    expect({ out, lookups: lookup.mock.calls.length }).toEqual({
+      out: { status: 'ok', file: { issue: 576, probed_at: '2026-12-01T09:00:00.000Z', verdicts: [] } }, lookups: 0,
+    });
+  });
+
+  it('a closing canary that fails after a stop still discards the run', async () => {
+    const canary = vi.fn(async () => false).mockResolvedValueOnce(true);
+    const out = await probeIssueRows(
+      { db: threeRows(), log, lookup: notFound, canary, beforeRow: () => false, sleep: noSleep }, 576,
+    );
+    expect(out).toEqual({ status: 'canary_failed', at: 'after' });
+  });
+
+  it('is never asked about an already-marked row, which costs nothing', async () => {
+    const beforeRow = vi.fn(() => true);
+    const out = await probeIssueRows(
+      { db: threeRows((db) => markUnrescued(db, 1, 576, '2026-09-01T00:00:00Z')), log, lookup: notFound, canary: okCanary, beforeRow, sleep: noSleep }, 576,
+    );
+    expect({ verdicts: verdictsOf(out), hookCalls: beforeRow.mock.calls.length })
+      .toEqual({ verdicts: [[1, 'already_marked'], [2, 'unrescued'], [3, 'unrescued']], hookCalls: 2 });
+  });
+
+  it('an already-marked row after the stop is not reported either: iteration has ended', async () => {
+    const db = fresh();
+    for (const id of [1, 2]) orphanWithIssue(db, id, 576);
+    markUnrescued(db, 2, 576, '2026-09-01T00:00:00Z');
+    const out = await probeIssueRows({ db, log, lookup: notFound, canary: okCanary, beforeRow: () => false, sleep: noSleep }, 576);
+    expect(verdictsOf(out)).toEqual([]);
   });
 });

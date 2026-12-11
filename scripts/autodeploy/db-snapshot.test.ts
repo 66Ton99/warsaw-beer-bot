@@ -1,7 +1,7 @@
 import { makeTempDirectory } from '../test-temp';
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync, readdirSync, copyFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, statSync, symlinkSync, writeFileSync, readdirSync, copyFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
@@ -13,9 +13,22 @@ import Database from 'better-sqlite3';
 const SCRIPT = resolve(__dirname, '../../deploy/db-snapshot.sh');
 
 function snap(...args: string[]): { code: number | null; out: string; err: string } {
-  const r = spawnSync('bash', [SCRIPT, ...args], { encoding: 'utf8' });
+  return snapWith(process.env, ...args);
+}
+
+function snapWith(env: NodeJS.ProcessEnv, ...args: string[]): { code: number | null; out: string; err: string } {
+  const r = spawnSync('bash', [SCRIPT, ...args], { encoding: 'utf8', env });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
+
+/** A PATH with what `restore` runs, and no getfacl/setfacl. */
+function pathWithoutAclTools(): string {
+  const dir = makeTempDirectory('wbb-snap-noacl-');
+  for (const tool of ['bash', 'tr', 'sha256sum', 'cut', 'cp', 'chmod', 'mv', 'rm']) symlinkSync(`/usr/bin/${tool}`, join(dir, tool));
+  return dir;
+}
+
+const aclOf = (p: string) => spawnSync('getfacl', ['-cp', p], { encoding: 'utf8' }).stdout;
 
 function sha(p: string): string {
   return createHash('sha256').update(readFileSync(p)).digest('hex');
@@ -163,6 +176,112 @@ describe('db-snapshot.sh restore', () => {
     expect(existsSync(`${live}-wal`)).toBe(false);
     expect(existsSync(`${live}-shm`)).toBe(false);
     expect(existsSync(`${live}.restore-partial`)).toBe(false);
+  });
+
+  // Stage 3a harness: the data-agent writes bot.db through an ACL whose mask is the group bits.
+  it('gives the restored database the mode of the file it replaces (664 stays 664)', () => {
+    const dir = makeTempDirectory('wbb-snap-');
+    const live = join(dir, 'bot.db');
+    plainDb(live, ['new']);
+    chmodSync(live, 0o664);
+    plainDb(join(dir, 'old.db'), ['old']);
+    const pre = join(dir, 's', 'x-rollback-pre.db');
+    expect(snap('snapshot', join(dir, 'old.db'), pre).code).toBe(0);
+    // A snapshot mode no umask can turn into 664, so a restore that kept the copy's own mode fails here.
+    chmodSync(pre, 0o600);
+
+    const r = snap('restore', pre, live);
+
+    expect([r.code, tags(live), statSync(live).mode & 0o777]).toEqual([0, ['old'], 0o664]);
+  });
+
+  it('restores when there is no database to replace yet, with the snapshot\'s own mode', () => {
+    const dir = makeTempDirectory('wbb-snap-');
+    const live = join(dir, 'bot.db');
+    plainDb(join(dir, 'old.db'), ['old']);
+    const pre = join(dir, 's', 'x-rollback-pre.db');
+    expect(snap('snapshot', join(dir, 'old.db'), pre).code).toBe(0);
+    chmodSync(pre, 0o600);
+    expect(existsSync(live)).toBe(false);
+
+    const r = snap('restore', pre, live);
+
+    expect([r.code, r.err, tags(live), statSync(live).mode & 0o777]).toEqual([0, '', ['old'], 0o600]);
+  });
+
+  it('keeps the data-agent\'s ACL write on the restored database: the inherited entry is not masked', () => {
+    const dir = makeTempDirectory('wbb-snap-');
+    const live = join(dir, 'bot.db');
+    plainDb(live, ['new']);
+    // What install-data-agent.sh does, with `nobody` standing in for wbb-data-agent.
+    expect(spawnSync('setfacl', ['-m', 'u:nobody:rw-', live]).status).toBe(0);
+    expect(spawnSync('setfacl', ['-d', '-m', 'u:nobody:rw-', dir]).status).toBe(0);
+    plainDb(join(dir, 'old.db'), ['old']);
+    const pre = join(dir, 's', 'x-rollback-pre.db');
+    expect(snap('snapshot', join(dir, 'old.db'), pre).code).toBe(0);
+    chmodSync(pre, 0o600);
+
+    expect(aclOf(live)).toBe('user::rw-\nuser:nobody:rw-\ngroup::r--\nmask::rw-\nother::r--\n\n');
+
+    const r = snap('restore', pre, live);
+
+    expect(r.code).toBe(0);
+    // The live file's ACL, copied entry for entry: mask::rw- is what lets the service write.
+    expect(aclOf(live)).toBe('user::rw-\nuser:nobody:rw-\ngroup::r--\nmask::rw-\nother::r--\n\n');
+  });
+
+  // AI review round 1, finding 5: the copy inherits the directory's default ACL, every entry masked;
+  // copying only the mode would widen the mask for an entry the live file never had.
+  it('gives an entry of the directory\'s default ACL that the live file lacks nothing: the live ACL is copied, not its mode', () => {
+    const dir = makeTempDirectory('wbb-snap-');
+    const live = join(dir, 'bot.db');
+    plainDb(live, ['new']);
+    expect(spawnSync('setfacl', ['-m', 'u:nobody:rw-', live]).status).toBe(0);
+    expect(spawnSync('setfacl', ['-d', '-m', 'u:nobody:rw-,g:daemon:rw-', dir]).status).toBe(0);
+    plainDb(join(dir, 'old.db'), ['old']);
+    const pre = join(dir, 's', 'x-rollback-pre.db');
+    expect(snap('snapshot', join(dir, 'old.db'), pre).code).toBe(0);
+    chmodSync(pre, 0o600);
+    const liveAcl = aclOf(live);
+    expect(liveAcl).toBe('user::rw-\nuser:nobody:rw-\ngroup::r--\nmask::rw-\nother::r--\n\n');
+
+    const r = snap('restore', pre, live);
+
+    expect([r.code, tags(live), aclOf(live)]).toEqual([0, ['old'], liveAcl]);
+  });
+
+  // AI review round 2, finding 13: the copy is made before its ACL; a failed ACL copy removes it.
+  it('a setfacl that fails: the database is not replaced and no restore-partial copy is left, 1', () => {
+    const dir = makeTempDirectory('wbb-snap-');
+    const live = join(dir, 'bot.db');
+    plainDb(live, ['new']);
+    plainDb(join(dir, 'old.db'), ['old']);
+    const pre = join(dir, 's', 'x-rollback-pre.db');
+    expect(snap('snapshot', join(dir, 'old.db'), pre).code).toBe(0);
+    const bin = makeTempDirectory('wbb-snap-bin-');
+    writeFileSync(join(bin, 'setfacl'), '#!/bin/bash\necho "setfacl: refused" >&2\nexit 1\n', { mode: 0o755 });
+    const files = readdirSync(dir).sort();
+
+    const r = snapWith({ ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` }, 'restore', pre, live);
+
+    expect([r.code, r.out, r.err, tags(live), readdirSync(dir).sort()]).toEqual([
+      1, '', `setfacl: refused\ndb-snapshot: could not copy the ACL of ${live} onto the restored copy; ${live} was not replaced\n`, ['new'], files,
+    ]);
+  });
+
+  it('without getfacl/setfacl on PATH falls back to the replaced file\'s mode (664 stays 664)', () => {
+    const dir = makeTempDirectory('wbb-snap-');
+    const live = join(dir, 'bot.db');
+    plainDb(live, ['new']);
+    chmodSync(live, 0o664);
+    plainDb(join(dir, 'old.db'), ['old']);
+    const pre = join(dir, 's', 'x-rollback-pre.db');
+    expect(snap('snapshot', join(dir, 'old.db'), pre).code).toBe(0);
+    chmodSync(pre, 0o600);
+
+    const r = snapWith({ ...process.env, PATH: pathWithoutAclTools() }, 'restore', pre, live);
+
+    expect([r.code, r.err, tags(live), statSync(live).mode & 0o777]).toEqual([0, '', ['old'], 0o664]);
   });
 
   it('refuses a snapshot whose checksum does not match, leaving the database untouched', () => {

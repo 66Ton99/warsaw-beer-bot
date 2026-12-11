@@ -1691,3 +1691,78 @@ describe('#664 contextual consumer identity', () => {
     ])).toBeNull();
   });
 });
+
+describe('style-family veto (#1064)', () => {
+  const wrclw: CatalogBeer[] = [
+    { id: 27, brewery: 'Stu Mostów Brewery', name: 'WRCLW Baltic Porter Nitro', abv: null, style: 'Porter - Baltic' },
+    { id: 18042, brewery: 'WRCLW', name: 'WRCLW Pils', abv: 5.0, style: 'Pilsner' },
+    { id: 13614, brewery: 'WRCLW', name: 'WRCLW Pszeniczny', abv: 5.0, style: 'Hefeweizen' },
+  ];
+
+  test('fuzzy: a brand-plus-Pils tap does not take the brand Baltic Porter', () => {
+    expect(matchBeer({ brewery: 'Stu Mostów Brewery', name: 'WRCLW Pils 12,5°' }, wrclw)).toBeNull();
+  });
+
+  test('exact: a Stout tap does not take the Pils that shares its brand-only key', () => {
+    expect(matchBeer({ brewery: 'WRCLW', name: 'WRCLW Stout' }, wrclw)).toBeNull();
+  });
+
+  test('exact: with the Stout row present, the Stout row wins over the newer Pils', () => {
+    const catalog = [...wrclw, { id: 500, brewery: 'WRCLW', name: 'WRCLW Stout', abv: 6.0, style: 'Stout' }];
+    expect(matchBeer({ brewery: 'WRCLW', name: 'WRCLW Stout' }, catalog)).toEqual({ id: 500, confidence: 1, source: 'exact' });
+  });
+
+  test('anchored: a mis-split Stout title does not anchor on the Pils', () => {
+    expect(matchBeer({ brewery: '', name: 'WRCLW Stout' }, wrclw)).toBeNull();
+  });
+
+  test('the same-family tap still matches exactly', () => {
+    expect(matchBeer({ brewery: 'WRCLW', name: 'WRCLW Pils' }, wrclw)).toEqual({ id: 18042, confidence: 1, source: 'exact' });
+  });
+
+  test('after a veto, the brand beer without a style word does not take the place (exact → fuzzy)', () => {
+    const catalog: CatalogBeer[] = [
+      { id: 61042, brewery: 'AleBrowar', name: 'Bałtycki Basior Pils', abv: 5, style: 'Pilsner - Other' },
+      { id: 10718, brewery: 'AleBrowar', name: 'Bałtycki Basior Bezalkoholowe', abv: 0.5, style: 'Non-Alcoholic' },
+    ];
+    expect(matchBeer({ brewery: 'ALEBROWAR Brewery', name: 'Bałtycki Basior Weizen 12°' }, catalog)).toBeNull();
+  });
+
+  test('after a veto, a same-family candidate still wins', () => {
+    const catalog: CatalogBeer[] = [
+      { id: 47615, brewery: 'ReCraft', name: 'New Zealand NEIPA', abv: 6, style: 'IPA - New Zealand' },
+      { id: 292, brewery: 'RECRAFT Brewery', name: 'New Zeland pils', abv: 5, style: 'Pilsner' },
+    ];
+    expect(matchBeer({ brewery: 'RECRAFT Brewery', name: 'New Zealand Pils 13°' }, catalog)?.id).toBe(292);
+  });
+
+  test('a tap without a style word is not vetoed', () => {
+    const catalog: CatalogBeer[] = [{ id: 7, brewery: 'Uwaga Piwo Brewery', name: 'UWAGA PILS', abv: 5, style: 'Pilsner' }];
+    expect(matchBeer({ brewery: 'Uwaga Piwo Brewery', name: 'Uwaga' }, catalog)).toEqual({ id: 7, confidence: 1, source: 'exact' });
+    expect(matchBeer({ brewery: 'Uwaga Piwo', name: 'Uwaga Pils' }, catalog)).toEqual({ id: 7, confidence: 1, source: 'exact' });
+  });
+});
+
+describe('#953 abbreviated <N>Y anniversary tokens in matchPrepared', () => {
+  test('matches 10Y Recovery 40° to 10 Years: Recovery and rejects 12 Years: Recovery', () => {
+    const catalog10: CatalogBeer[] = [
+      { id: 6728577, brewery: 'Moersleutel Craft Brewery', name: '10 Years: Recovery', abv: 14.0, style: 'Stout - Imperial / Double' },
+    ];
+    expect(matchBeer({ brewery: 'Moersleutel Brewery', name: '10Y Recovery 40°', abv: 14.0 }, catalog10))
+      .toEqual({ id: 6728577, confidence: 1, source: 'exact' });
+
+    const catalog12: CatalogBeer[] = [
+      { id: 9999999, brewery: 'Moersleutel Craft Brewery', name: '12 Years: Recovery', abv: 14.0, style: 'Stout - Imperial / Double' },
+    ];
+    expect(matchBeer({ brewery: 'Moersleutel Brewery', name: '10Y Recovery 40°', abv: 14.0 }, catalog12))
+      .toBeNull();
+  });
+
+  test('rejects cross-grade year overlap (3Y Recovery 5° vs 5 Years: Recovery 3°)', () => {
+    const catalog: CatalogBeer[] = [
+      { id: 8888888, brewery: 'Moersleutel Craft Brewery', name: '5 Years: Recovery 3°', abv: 10.0 },
+    ];
+    expect(matchBeer({ brewery: 'Moersleutel Brewery', name: '3Y Recovery 5°', abv: 10.0 }, catalog))
+      .toBeNull();
+  });
+});

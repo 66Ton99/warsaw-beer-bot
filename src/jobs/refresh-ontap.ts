@@ -60,7 +60,9 @@ export async function refreshOntap(deps: Deps): Promise<void> {
     let indexPubs: IndexPub[];
     try {
       await onProgress(`🍻 ontap ${city.slug}: парсю індекс…`, { force: true });
-      const indexHtml = await http.get(`https://ontap.pl/${city.slug}`);
+      // #1065: the trailing slash is load-bearing — since 2026-12-10 ontap.pl answers
+      // `/<slug>` with HTTP 500 and an empty body, while `/<slug>/` serves the index.
+      const indexHtml = await http.get(`https://ontap.pl/${city.slug}/`);
       indexPubs = filterIndexBySlugs(parseOntapCityIndex(indexHtml), deps.pubSlugs);
     } catch (e) {
       log.warn({ err: e, city: city.slug }, 'ontap city index failed');
@@ -217,7 +219,7 @@ function isRememberedMerge(db: DB, link: MatchRow | null): boolean {
   return getBeer(db, link.untappd_beer_id)?.untappd_id != null;
 }
 
-function listBeerCatalog(db: DB): { id: number; brewery: string; name: string; style: string | null; abv: number | null }[] {
+export function listBeerCatalog(db: DB): { id: number; brewery: string; name: string; style: string | null; abv: number | null }[] {
   return db
     .prepare(`SELECT b.id, b.brewery, b.name, b.style, b.abv FROM beers b
       WHERE NOT ${inactiveLegacyOrphanPredicate}`)

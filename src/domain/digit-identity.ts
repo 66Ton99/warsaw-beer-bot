@@ -8,7 +8,7 @@
 // The rules below are measured, not guessed (spec 2026-09-16-636-digit-identity-design.md, prototype over
 // 1 658 known-different pairs, 55 known-same pairs and 1 494 live tap links).
 
-import { baseNormalize, stripLegalForm, canonicalizeBreweryBrand, BREWERY_NOISE, BREWERY_COLLAB_SEP } from './normalize';
+import { baseNormalize, stripLegalForm, canonicalizeBreweryBrand, expandAnniversaryYearAbbrev, extractAnniversaryYears, BREWERY_NOISE, BREWERY_COLLAB_SEP } from './normalize';
 import { isAleStyle } from './czech-grade';
 
 export interface DigitIdentityContext {
@@ -33,6 +33,10 @@ export interface NameDigits {
   hops?: string[];
   tapCodes?: string[];
   hardCodes?: string[];
+  /** #896: Roman series numerals II–IX (`TURBO% II` → `2`). They only cover a number of the other side. */
+  romans?: string[];
+  /** #953: Anniversary year count (`10Y` / `10 Years` -> `10`), omitted when empty. */
+  anniversaryYears?: string[];
 }
 
 // `same` > `year-fallback` > `number-fallback` > `different`. The two fallbacks are "acceptable when nothing better
@@ -61,6 +65,10 @@ const VERSION = /^\d+\.0$/;
 // 15–20 are mostly series numbers (`Juicy Trap 19`).
 const SOFT_MIN = 8;
 const SOFT_MAX = 14;
+// #896: a standalone roman series numeral, canonical II–IX only. One-letter I, V, X already mean something else
+// (a pronoun, a version marker, a collab separator), and XI–XX are brand words in the catalog (`XX Bitter`).
+const ROMAN = /(?<![\p{L}\p{N}])(ii|iii|iv|vi|vii|viii|ix)(?![\p{L}\p{N}])/giu;
+const ROMAN_VALUES: Record<string, string> = { ii: '2', iii: '3', iv: '4', vi: '6', vii: '7', viii: '8', ix: '9' };
 
 function canon(raw: string): string {
   const [int, frac] = raw.replace(',', '.').split('.');
@@ -71,10 +79,13 @@ function canon(raw: string): string {
 function readOrdinaryNameDigits(name: string): NameDigits {
   let s = name.replace(ABV, ' ').replace(ABV_LABELLED, ' ');
   const grades = [...s.matchAll(GRADE)].map((m) => canon(m[1]));
-  s = s
-    .replace(GRADE, ' ')
-    .replace(YEAR_APOSTROPHE_BEFORE, '$1 20$2 ')
-    .replace(YEAR_APOSTROPHE_AFTER, ' 20$1 ');
+  s = expandAnniversaryYearAbbrev(
+    s
+      .replace(GRADE, ' ')
+      .replace(YEAR_APOSTROPHE_BEFORE, '$1 20$2 ')
+      .replace(YEAR_APOSTROPHE_AFTER, ' 20$1 '),
+  );
+  const anniversaryYears = extractAnniversaryYears(s);
 
   const numbers: string[] = [];
   const soft: string[] = [];
@@ -99,6 +110,7 @@ function readOrdinaryNameDigits(name: string): NameDigits {
     versions: versions.sort(),
     years: [...years].sort(),
     hasLetters: /\p{L}/u.test(s),
+    ...(anniversaryYears.length > 0 ? { anniversaryYears } : {}),
   };
 }
 
@@ -266,8 +278,10 @@ function findSeriesCodeSpans(name: string, context?: DigitIdentityContext): Code
 function readProfile(name: string, context?: DigitIdentityContext, side?: Side): NameDigits {
   const branded = maskSpans(name, findBrandNumberSpans(name, context));
   const spans = [...findHopSpans(branded, context, side), ...findSeriesCodeSpans(branded, context)];
-  const ordinary = readOrdinaryNameDigits(maskSpans(branded, spans));
+  const masked = maskSpans(branded, spans);
+  const ordinary = readOrdinaryNameDigits(masked);
   ordinary.hasLetters = readOrdinaryNameDigits(name).hasLetters;
+  const romans = [...masked.matchAll(ROMAN)].map((m) => ROMAN_VALUES[m[1].toLowerCase()]).sort();
   const hops = [...new Set(spans.filter((span) => span.kind === 'hop').map((span) => span.id))].sort();
   const tapCodes = [...new Set(spans.filter((span) => span.kind === 'tap').map((span) => span.id))].sort();
   const hardCodes = spans.filter((span) => span.kind === 'hard').map((span) => span.id).sort();
@@ -275,6 +289,7 @@ function readProfile(name: string, context?: DigitIdentityContext, side?: Side):
     ...(hops.length > 0 ? { hops } : {}),
     ...(tapCodes.length > 0 ? { tapCodes } : {}),
     ...(hardCodes.length > 0 ? { hardCodes } : {}),
+    ...(romans.length > 0 ? { romans } : {}),
   };
 }
 
@@ -302,12 +317,25 @@ function minus(xs: readonly string[], ys: readonly string[]): string[] {
 // A soft number on one side against a grade on the other, when the soft side is the only one carrying a
 // number and it disagrees with the grade: `KONRAD 12°` vs `Konrad Svetlé Výčepní 10`.
 function softContradictsGrade(x: NameDigits, y: NameDigits): boolean {
+  // #896: both sides are read after the romans pair off, so a paired soft number neither contradicts nor
+  // satisfies the grade (`Saga VIII 9` vs `Saga 8 12°`).
+  const xSoft = softLeftAfterRomans(x, y);
+  const ySoft = softLeftAfterRomans(y, x);
   return (
-    x.soft.length > 0 &&
-    y.soft.length === 0 &&
+    xSoft.length > 0 &&
+    ySoft.length === 0 &&
     y.grades.length > 0 &&
-    !x.soft.some((n) => y.grades.includes(n))
+    !xSoft.some((n) => y.grades.includes(n))
   );
+}
+
+// #896: the soft numbers of `x` left once `y`'s romans pair off. A soft number already paired with `y`'s own
+// arabic soft number stays with it, so a roman covers only the rest (`Saga 8 10` ↔ `Saga VIII 8 10`). Without
+// romans this is `x.soft` unchanged.
+function softLeftAfterRomans(x: NameDigits, y: NameDigits): string[] {
+  const unpaired = minus(x.soft, y.soft);
+  const covered = minus(unpaired, minus(unpaired, y.romans ?? []));
+  return minus(x.soft, covered);
 }
 
 function hasCzechLagerStyle(style: string | null | undefined): boolean {
@@ -366,23 +394,29 @@ export function digitIdentity(
   if (minus(input.hardCodes ?? [], candidate.hardCodes ?? []).length > 0) return 'different';
   const candidateCodeOnly = minus(candidate.hardCodes ?? [], input.hardCodes ?? []);
   if (czechGradesContradict(input, candidate, context)) return 'different';
-  // 1. Every hard number of the input must pair off with the candidate's numbers, or be covered by its grade or
-  //    soft number.
-  if (minus(minus(input.numbers, candidate.numbers), [...candidate.grades, ...candidate.soft]).length > 0) {
+  if (differentNonEmptySets(input.anniversaryYears ?? [], candidate.anniversaryYears ?? [])) return 'different';
+  // 1. Every hard number of the input must pair off with the candidate's numbers, or be covered by its grade, soft
+  //    number or roman numeral (#896: `Turbo%2` ↔ `TURBO% II`). A roman only covers; it is never a number itself.
+  const inputRomans = input.romans ?? [];
+  const candidateRomans = candidate.romans ?? [];
+  if (minus(minus(input.numbers, candidate.numbers), [...candidate.grades, ...candidate.soft, ...candidateRomans]).length > 0) {
     return 'different';
   }
-  const candidateOnly = minus(minus(candidate.numbers, input.numbers), [...input.grades, ...input.soft]);
+  const candidateOnly = minus(minus(candidate.numbers, input.numbers), [...input.grades, ...input.soft, ...inputRomans]);
   const hasCandidateOnly = candidateOnly.length > 0 || candidateCodeOnly.length > 0;
   // A candidate-only number is a fallback only while the input carries no number of its own that the candidate
   // lacks — a soft number (`Trappistes Rochefort 10` is not `Trappistes Rochefort 6`) or a version (`Potion #2.0`
   // is not `Potion #18`). Grades are extract, not a number.
   const inputOwnUnmatched = [
-    ...minus(input.soft, [...candidate.numbers, ...candidate.soft, ...candidate.grades]),
+    ...minus(input.soft, [...candidate.numbers, ...candidate.soft, ...candidate.grades, ...candidateRomans]),
     ...minus(input.versions, candidate.versions),
   ];
   if (hasCandidateOnly && inputOwnUnmatched.length > 0) return 'different';
   // 2. Grades and soft numbers never split on their own — except where they are the only number carrier.
-  if (input.soft.length > 0 && candidate.soft.length > 0 && input.soft.join(' ') !== candidate.soft.join(' ')) {
+  //    #896: a soft number the other side spells as a roman numeral is paired off before the comparison.
+  const inputSoftLeft = softLeftAfterRomans(input, candidate);
+  const candidateSoftLeft = softLeftAfterRomans(candidate, input);
+  if (inputSoftLeft.length > 0 && candidateSoftLeft.length > 0 && inputSoftLeft.join(' ') !== candidateSoftLeft.join(' ')) {
     return 'different';
   }
   if (softContradictsGrade(input, candidate) || softContradictsGrade(candidate, input)) return 'different';

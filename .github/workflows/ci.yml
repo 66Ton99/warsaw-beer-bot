@@ -15,8 +15,47 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # What this run has to prove. A pull request that changes nothing but decision files
+  # (decisions/<date>-pin-<id>.json — a human's consent to a curated pin, executed by the data-agent
+  # after the merge) touches no code: its tests, builds and image would exercise what the PR does
+  # not change, while the owner waits to merge a one-file approval. For such a PR only the
+  # decision-file lint runs. Everything else, and every push, is `full`.
+  # A saving, not a lock: the service itself proves "decisions only" from GitHub before executing.
+  scope:
+    name: scope
+    runs-on: ubuntu-24.04
+    outputs:
+      decisions_only: ${{ steps.scope.outputs.decisions_only }}
+    steps:
+      # Full history, as in `build`: the three-dot diff needs the merge base with the base branch.
+      # Only on a pull request: a push is `full` without looking, and must not depend on one more fetch.
+      # The base is named by its full ref: a tag called origin/<base> must not be what the diff resolves.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+
+      - name: Classify the changed paths
+        id: scope
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          scope=full
+          if [ "$EVENT" = pull_request ]; then
+            scope=$(git diff --no-renames --name-only "refs/remotes/origin/$BASE_REF...HEAD" | bash scripts/decisions/pr-scope.sh)
+          fi
+          echo "scope: $scope"
+          if [ "$scope" = decisions-only ]; then
+            echo "decisions_only=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "decisions_only=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: build (${{ matrix.name }})
+    needs: [scope]
     # Not ubuntu-latest: the host runs 24.04's classic sudo. On 26.04 /usr/sbin/visudo is
     # visudo-rs, which refuses the wildcard arguments of our sudoers (#947).
     runs-on: ubuntu-24.04
@@ -31,7 +70,13 @@ jobs:
             dir: extension
             node: 24
     steps:
+      # Full history: the root leg's decision-file check diffs the PR against the merge base
+      # with its base branch (`origin/<base>...HEAD`), which a depth-1 checkout does not have
+      # ("no merge base"), and fetch-depth 0 is also what fetches refs/remotes/origin/<base>.
+      # Unconditional rather than a matrix expression: `cond && 0 || 1` is always 1 (0 is falsy).
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       # Both legs run the version production runs. This is not a convention: it is
       # asserted by scripts/workflow-node-version.test.ts against engines.node.
@@ -41,15 +86,37 @@ jobs:
           cache: npm
           cache-dependency-path: ${{ matrix.dir }}/package-lock.json
 
+      # A decisions-only PR needs the root install for the lint below and nothing from the extension.
       - name: Install
+        if: matrix.name == 'root' || needs.scope.outputs.decisions_only != 'true'
         run: npm ci
         working-directory: ${{ matrix.dir }}
 
+      # Decisions by merge (spec docs/superpowers/specs/2026-12/2026-12-05-agent-decisions-pin-design.md):
+      # every decisions/*.json passes the service's schema, and on a PR a decision file never travels
+      # with anything outside decisions/. HEAD on a PR is its merge ref; the three-dot diff against
+      # the base counts only the PR's own changes even when the base has moved on since. On a push
+      # there is no PR to judge, only the files. The base goes through env, never into the script text.
+      - name: Decision files
+        if: matrix.name == 'root'
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            npm run -s decisions:lint -- --base "refs/remotes/origin/$BASE_REF"
+          else
+            npm run -s decisions:lint
+          fi
+
       - name: Typecheck
+        if: needs.scope.outputs.decisions_only != 'true'
         run: npm run typecheck
         working-directory: ${{ matrix.dir }}
 
       - name: Test
+        if: needs.scope.outputs.decisions_only != 'true'
         run: npm test
         working-directory: ${{ matrix.dir }}
 
@@ -64,7 +131,10 @@ jobs:
   image:
     name: image
     runs-on: ubuntu-24.04
-    needs: [build]
+    needs: [scope, build]
+    # Skipped only for a decisions-only PR (see `scope`): there is no code to build an image from
+    # that main does not already have. On every other event it runs, and `ci` insists on it.
+    if: needs.scope.outputs.decisions_only != 'true'
     timeout-minutes: 30
     # Job-level and the same on every event; the steps that use the write scopes run on a
     # main push only (each carries the main-push `if:`).
@@ -190,18 +260,27 @@ jobs:
   # failed matrix leg would leave the required check *pending* forever and
   # every PR would hang instead of going red.
   # `image` must succeed on every event (image spec §3.1): it builds and smokes the
-  # runtime on a PR too, so skipped is never accepted.
+  # runtime on a PR too, so skipped is not accepted — with one exception: a decisions-only PR
+  # (see `scope`), where `image` must be exactly skipped. A `scope` that did not succeed is red:
+  # nothing may pass on an unknown scope.
   ci:
     name: ci
     runs-on: ubuntu-latest
-    needs: [build, image]
+    needs: [scope, build, image]
     if: always()
     steps:
       - name: Report results
         env:
+          SCOPE: ${{ needs.scope.result }}
+          DECISIONS_ONLY: ${{ needs.scope.outputs.decisions_only }}
           BUILD: ${{ needs.build.result }}
           IMAGE: ${{ needs.image.result }}
         run: |
-          echo "build: $BUILD; image: $IMAGE"
+          echo "scope: $SCOPE (decisions only: $DECISIONS_ONLY); build: $BUILD; image: $IMAGE"
+          [ "$SCOPE" = success ] || exit 1
           [ "$BUILD" = success ] || exit 1
-          [ "$IMAGE" = success ]
+          if [ "$DECISIONS_ONLY" = true ]; then
+            [ "$IMAGE" = skipped ]
+          else
+            [ "$IMAGE" = success ]
+          fi

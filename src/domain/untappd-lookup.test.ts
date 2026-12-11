@@ -267,7 +267,7 @@ describe('lookupBeer', () => {
   describe('fuzzy target normalization (#137)', () => {
     test('matched: strips duplicated brewery before fuzzy matching candidate names', async () => {
       const search = fakeSearch(() => [
-        { bid: 7201, beer_name: 'Nealko', brewery_name: 'Rohozec', style: 'IPA', abv: 5, global_rating: 3.5 },
+        { bid: 7201, beer_name: 'Nealko', brewery_name: 'Rohozec', style: 'IPA', abv: 0.5, global_rating: 3.5 },
       ]);
       const out = await lookupBeer({
         brewery: 'Rohozec Brewery',
@@ -1304,6 +1304,58 @@ describe('#427 upstream identity evidence', () => {
     expect(out.result.bid).toBe(1741395);
   });
 
+  test('style-family veto: a sole native-alias candidate of another family is rejected (#1064)', async () => {
+    const porter = { bid: 2, beer_name: 'WRCLW Baltic Porter Nitro', brewery_name: 'WRCLW', style: 'Porter - Baltic', abv: 9,
+      global_rating: 3.9, brewery_alias: ['Browar Stu Mostów', 'Stu Mostów'] };
+    const search = fakeSearch(() => [porter]);
+
+    const out = await lookupBeer({ brewery: 'Stu Mostów Brewery', name: 'WRCLW Pils 12,5°', abv: null, search });
+
+    expect(out.kind).toBe('not_found');
+    assert(out.kind === 'not_found');
+    expect(out.candidates.map((c) => c.bid)).toEqual([2]);
+  });
+
+  test('style-family veto: a sole candidate of another family is rejected (#1064)', async () => {
+    const search = fakeSearch(() => [
+      { bid: 3, beer_name: 'Katowickie Weizen', brewery_name: 'Browar Katowice', style: 'Wheat Beer - Hefeweizen', abv: 5, global_rating: 3.5 },
+    ]);
+
+    const out = await lookupBeer({ brewery: 'Browar Katowice', name: 'Katowickie Pils 12°', abv: null, search });
+
+    expect(out.kind).toBe('not_found');
+  });
+
+  const katowickieBeside = (otherName: string) => fakeSearch(() => [
+    { bid: 3, beer_name: 'Katowickie Weizen', brewery_name: 'Browar Katowice', style: 'Wheat Beer - Hefeweizen', abv: 5, global_rating: 3.5 },
+    { bid: 5, beer_name: otherName, brewery_name: 'Browar Katowice', style: 'Lager', abv: 5, global_rating: 3.4 },
+  ]);
+
+  test('style-family veto: beside a vetoed Weizen, the style-less brand beer is not taken (#1064)', async () => {
+    const out = await lookupBeer({ brewery: 'Browar Katowice', name: 'Katowickie Pils 12°', abv: null, search: katowickieBeside('Katowickie') });
+
+    expect(out.kind).toBe('not_found');
+  });
+
+  test('style-family veto: beside a vetoed Weizen, the same-family beer is taken (#1064)', async () => {
+    const out = await lookupBeer({ brewery: 'Browar Katowice', name: 'Katowickie Pils 12°', abv: null, search: katowickieBeside('Katowickie Pils') });
+
+    assert(out.kind === 'matched');
+    expect(out.result.bid).toBe(5);
+  });
+
+  test('style-family veto: the same family still matches (#1064)', async () => {
+    const search = fakeSearch(() => [
+      { bid: 4, beer_name: 'Katowickie Pils', brewery_name: 'Browar Katowice', style: 'Pilsner - German', abv: 5, global_rating: 3.5 },
+    ]);
+
+    const out = await lookupBeer({ brewery: 'Browar Katowice', name: 'Katowickie Pils 12°', abv: null, search });
+
+    expect(out.kind).toBe('matched');
+    assert(out.kind === 'matched');
+    expect(out.result.bid).toBe(4);
+  });
+
   test('native brewery alias: a sole candidate with contradictory ABV is rejected', async () => {
     const search = fakeSearch(() => [
       { bid: 1, beer_name: 'Okocim Jasne', brewery_name: 'Browar Okocim', style: 'Lager', abv: 9, global_rating: 3,
@@ -1673,6 +1725,21 @@ describe('lookupBeer — name identity floor (#505)', () => {
 });
 
 describe('#353 zero-hit descriptor and packaging retry with guards', () => {
+  test.each([
+    ['Kraken IPA', 'not_found'],
+    ['Kraken Imperial Stout', 'matched'],
+  ])('style-family veto reads the original name across the retry: %s → %s (#1064)', async (candName, kind) => {
+    const search: BeerSearch = {
+      search: async (query: string) => (query.includes('Stout') ? [] : [{
+        bid: 9100, beer_name: candName, brewery_name: 'Browar Kraken', style: null, abv: 7, global_rating: 3.8,
+      }]),
+    };
+
+    const out = await lookupBeer({ brewery: 'Browar Kraken', name: 'Kraken Stout', search });
+
+    expect(out.kind).toBe(kind);
+  });
+
   test('rescues trailing style descriptors when primary search zeroes (#590 Mazák)', async () => {
     const search: BeerSearch = {
       search: async (query: string) => {
@@ -2370,6 +2437,316 @@ describe('#665 Czech grade lookup context', () => {
         search,
       });
       expect(out.kind).toBe('not_found');
+    });
+
+    test('matches CYDR DZIK / Cydr półsłodki to Cydrownia Dzik Półsłodki over gruszkowy sibling (#485, 288)', async () => {
+      const search = fakeSearch(() => [
+        { bid: 5441672, beer_name: 'Dzik Półsłodki', brewery_name: 'Cydrownia', style: 'Cider - Sweet', abv: 4.5, global_rating: 3.51, rating_count: 146 },
+        { bid: 5540885, beer_name: 'Dzik Półsłodki Gruszkowy', brewery_name: 'Cydrownia', style: 'Cider - Perry / Poiré', abv: 4.5, global_rating: 3.48, rating_count: 118 },
+      ]);
+      const out = await lookupBeer({
+        brewery: 'CYDR DZIK',
+        name: 'Cydr półsłodki',
+        abv: 4.5,
+        search,
+      });
+      expect(out.kind).toBe('matched');
+      assert(out.kind === 'matched');
+      expect(out.result.bid).toBe(5441672);
+    });
+
+    test('matches CYDR DZIK Brewery / Cydr Gruszka to Cydrownia Dzik Polska Gruszka over gruszkowy siblings (#485, 11989)', async () => {
+      const search = fakeSearch(() => [
+        { bid: 880240, beer_name: 'Dzik Polska Gruszka', brewery_name: 'Cydrownia', style: 'Cider - Perry / Poiré', abv: 4.5, global_rating: 3.4, rating_count: 285 },
+        { bid: 5540885, beer_name: 'Dzik Półsłodki Gruszkowy', brewery_name: 'Cydrownia', style: 'Cider - Perry / Poiré', abv: 4.5, global_rating: 3.48, rating_count: 118 },
+        { bid: 1760278, beer_name: 'Gruszkowy Grójecki', brewery_name: 'Cydrownia', style: 'Cider - Perry / Poiré', abv: 4.5, global_rating: 2.74, rating_count: 25 },
+      ]);
+      const out = await lookupBeer({
+        brewery: 'CYDR DZIK Brewery',
+        name: 'Cydr Gruszka',
+        abv: 4.5,
+        search,
+      });
+      expect(out.kind).toBe('matched');
+      assert(out.kind === 'matched');
+      expect(out.result.bid).toBe(880240);
+    });
+
+    test('rejects single-token gruszka against multi-token gruszkowy siblings via #746 (#485, 11989)', async () => {
+      const search = fakeSearch(() => [
+        { bid: 5540885, beer_name: 'Dzik Półsłodki Gruszkowy', brewery_name: 'Cydrownia', style: 'Cider - Perry / Poiré', abv: 4.5, global_rating: 3.48, rating_count: 118 },
+        { bid: 1760278, beer_name: 'Gruszkowy Grójecki', brewery_name: 'Cydrownia', style: 'Cider - Perry / Poiré', abv: 4.5, global_rating: 2.74, rating_count: 25 },
+      ]);
+      const out = await lookupBeer({
+        brewery: 'CYDR DZIK Brewery',
+        name: 'Cydr Gruszka',
+        abv: 4.5,
+        search,
+      });
+      expect(out.kind).toBe('not_found');
+    });
+
+    test('rejects CYDR DZIK / polski cydr @4.5 against 0% null-ABV and 4.5% Cydrownia siblings (#485, 31299)', async () => {
+      const search = fakeSearch(() => [
+        { bid: 825830, beer_name: 'Dzik 4.5%', brewery_name: 'Cydrownia', style: 'Cider - Sweet', abv: 4.5, global_rating: 3.37, rating_count: 500 },
+        { bid: 880240, beer_name: 'Dzik Polska Gruszka', brewery_name: 'Cydrownia', style: 'Cider - Perry / Poiré', abv: 4.5, global_rating: 3.4, rating_count: 285 },
+        { bid: 5441672, beer_name: 'Dzik Półsłodki', brewery_name: 'Cydrownia', style: 'Cider - Sweet', abv: 4.5, global_rating: 3.51, rating_count: 146 },
+        { bid: 4670053, beer_name: 'Dzik Jabłko i Trawa Cytrynowa 0%', brewery_name: 'Cydrownia', style: 'Cider - Other', abv: null, global_rating: 3.1, rating_count: 101 },
+      ]);
+      const out = await lookupBeer({
+        brewery: 'CYDR DZIK',
+        name: 'polski cydr',
+        abv: 4.5,
+        search,
+      });
+      expect(out.kind).toBe('not_found');
+    });
+
+    test('rejects CYDR DZIK Brewery / Cydr Jabłko @4.5 against 0% null-ABV candidates (#485, 32126)', async () => {
+      const search = fakeSearch(() => [
+        { bid: 4670053, beer_name: 'Dzik Jabłko i Trawa Cytrynowa 0%', brewery_name: 'Cydrownia', style: 'Cider - Other', abv: null, global_rating: 3.1, rating_count: 101 },
+        { bid: 4670055, beer_name: 'Dzik Jabłko i Marakuja 0%', brewery_name: 'Cydrownia', style: 'Cider - Other', abv: null, global_rating: 3.2, rating_count: 80 },
+      ]);
+      const out = await lookupBeer({
+        brewery: 'CYDR DZIK Brewery',
+        name: 'Cydr Jabłko',
+        abv: 4.5,
+        search,
+      });
+      expect(out.kind).toBe('not_found');
+    });
+
+    test('blocks Stage 2a exact-key bypass against 0% null-ABV candidate (#485)', async () => {
+      const search = fakeSearch(() => [
+        { bid: 9999001, beer_name: 'Dzik Jabłko 0%', brewery_name: 'Cydrownia', style: 'Cider - Other', abv: null, global_rating: 3.1, rating_count: 40 },
+      ]);
+      const out = await lookupBeer({
+        brewery: 'Cydrownia',
+        name: 'Dzik Jabłko',
+        abv: 4.5,
+        search,
+      });
+      expect(out.kind).toBe('not_found');
+    });
+
+    test('does not treat 5.0% in candidate name as 0% non-alcoholic when candidate ABV is null or 5.0 (#485)', async () => {
+      const outNull = await lookupBeer({
+        brewery: 'Cydrownia',
+        name: 'Dzik Jabłko 5.0%',
+        abv: 5.0,
+        search: fakeSearch(() => [
+          { bid: 9999002, beer_name: 'Dzik Jabłko 5.0%', brewery_name: 'Cydrownia', style: 'Cider - Sweet', abv: null, global_rating: 3.4, rating_count: 50 },
+        ]),
+      });
+      expect(outNull.kind).toBe('matched');
+      assert(outNull.kind === 'matched');
+      expect(outNull.result.bid).toBe(9999002);
+
+      const outFive = await lookupBeer({
+        brewery: 'Cydrownia',
+        name: 'Dzik Jabłko 5.0%',
+        abv: 5.0,
+        search: fakeSearch(() => [
+          { bid: 9999002, beer_name: 'Dzik Jabłko 5.0%', brewery_name: 'Cydrownia', style: 'Cider - Sweet', abv: 5.0, global_rating: 3.4, rating_count: 50 },
+        ]),
+      });
+      expect(outFive.kind).toBe('matched');
+      assert(outFive.kind === 'matched');
+      expect(outFive.result.bid).toBe(9999002);
+    });
+
+    test('preserves bare Cydr without emptying and does not strip unconfirmed brand lines like CiderInn (#485)', async () => {
+      const bareHit = await lookupBeer({
+        brewery: 'CYDR DZIK',
+        name: 'Cydr',
+        abv: 4.5,
+        search: fakeSearch(() => [
+          { bid: 9999003, beer_name: 'Cydr', brewery_name: 'Cydrownia', style: 'Cider - Sweet', abv: 4.5, global_rating: 3.4, rating_count: 50 },
+        ]),
+      });
+      expect(bareHit.kind).toBe('matched');
+      assert(bareHit.kind === 'matched');
+      expect(bareHit.result.bid).toBe(9999003);
+
+      const unconfirmedLine = await lookupBeer({
+        brewery: 'CYDR DZIK',
+        name: 'Polski',
+        abv: 4.5,
+        search: fakeSearch(() => [
+          { bid: 9999004, beer_name: 'CiderInn Polske', brewery_name: 'Cydrownia', style: 'Cider - Sweet', abv: 4.5, global_rating: 3.4, rating_count: 50 },
+        ]),
+      });
+      expect(unconfirmedLine.kind).toBe('not_found');
+    });
+
+    test('strictPool swappedBrandNameScore rejects contradicting known ABV but keeps null ABV (#485, #405)', async () => {
+      const contradicted = await lookupBeer({
+        brewery: 'PanIPAni Brewery',
+        name: 'Trzech Kumpli',
+        abv: 4.5,
+        search: fakeSearch(() => [
+          { bid: 1000186, beer_name: 'Pan IPAni', brewery_name: 'Browar Trzech Kumpli', style: 'IPA - White / Wheat', abv: 6.0, global_rating: 3.81 },
+        ]),
+      });
+      expect(contradicted.kind).toBe('not_found');
+    });
+
+    test('blocks spaced "0 %" and bare "0.0" in null-ABV candidate names (#485 review)', async () => {
+      const outSpaced = await lookupBeer({
+        brewery: 'Cydrownia',
+        name: 'Dzik Jabłko',
+        abv: 4.5,
+        search: fakeSearch(() => [
+          { bid: 9999010, beer_name: 'Dzik Jabłko 0 %', brewery_name: 'Cydrownia', style: 'Cider - Other', abv: null, global_rating: 3.1, rating_count: 40 },
+        ]),
+      });
+      expect(outSpaced.kind).toBe('not_found');
+
+      const outBareZero = await lookupBeer({
+        brewery: 'Cydrownia',
+        name: 'Dzik Jabłko',
+        abv: 4.5,
+        search: fakeSearch(() => [
+          { bid: 9999011, beer_name: 'Dzik Jabłko 0.0', brewery_name: 'Cydrownia', style: 'Cider - Other', abv: null, global_rating: 3.1, rating_count: 40 },
+        ]),
+      });
+      expect(outBareZero.kind).toBe('not_found');
+    });
+
+    test('upfront alcohol veto runs before digitIdentity so 0.5% beer does not suppress 5% #2 fallback (#485 review)', async () => {
+      const out = await lookupBeer({
+        brewery: 'Example Brewery',
+        name: 'Amber Lager',
+        abv: 5.0,
+        search: fakeSearch(() => [
+          { bid: 9999012, beer_name: 'Amber Lager', brewery_name: 'Example Brewery', style: 'Lager', abv: 0.5, global_rating: 3.0, rating_count: 50 },
+          { bid: 9999013, beer_name: 'Amber Lager #2', brewery_name: 'Example Brewery', style: 'Lager', abv: 5.0, global_rating: 3.6, rating_count: 60 },
+        ]),
+      });
+      expect(out.kind).toBe('matched');
+      assert(out.kind === 'matched');
+      expect(out.result.bid).toBe(9999013);
+    });
+
+    test('alcohol veto does not unlock singleton shared-token fallback after dropping a strict mismatch (#485 review)', async () => {
+      const out = await lookupBeer({
+        brewery: 'Example Brewery',
+        name: 'Blackberry Nebuchadnezzar',
+        abv: 5.0,
+        search: fakeSearch(() => [
+          { bid: 9999014, beer_name: 'Blackberry Trombone', brewery_name: 'Example Brewery', style: 'Sour', abv: 5.0, global_rating: 3.5, rating_count: 40 },
+          { bid: 9999015, beer_name: 'Blackberry Nebuchadnezzar', brewery_name: 'Example Brewery', style: 'Non-Alcoholic', abv: 0.5, global_rating: 3.1, rating_count: 20 },
+        ]),
+      });
+      expect(out.kind).toBe('not_found');
+    });
+
+    test('does not strip Cider from non-cider beers like Cider Donut Stout (#485 review)', async () => {
+      const out = await lookupBeer({
+        brewery: 'Example Brewery',
+        name: 'Donute',
+        abv: 8.0,
+        search: fakeSearch(() => [
+          { bid: 9999016, beer_name: 'Cider Donut Stout', brewery_name: 'Example Brewery', style: 'Stout - Pastry', abv: 8.0, global_rating: 3.9, rating_count: 100 },
+        ]),
+      });
+      expect(out.kind).toBe('not_found');
+    });
+
+    test('does not match bare 0.0 inside alphanumeric tokens like v0.0beta, but catches 0.0. and 0.00 (#485 review r2)', async () => {
+      const outBeta = await lookupBeer({
+        brewery: 'Example Brewery',
+        name: 'Prototype v0.0beta',
+        abv: 5.0,
+        search: fakeSearch(() => [
+          { bid: 9999020, beer_name: 'Prototype v0.0beta', brewery_name: 'Example Brewery', style: 'IPA', abv: 5.0, global_rating: 3.7, rating_count: 50 },
+        ]),
+      });
+      expect(outBeta.kind).toBe('matched');
+      assert(outBeta.kind === 'matched');
+      expect(outBeta.result.bid).toBe(9999020);
+
+      const outDot = await lookupBeer({
+        brewery: 'Example Brewery',
+        name: 'Orchard 0.0.',
+        abv: null,
+        search: fakeSearch(() => [
+          { bid: 9999021, beer_name: 'Orchard', brewery_name: 'Example Brewery', style: 'IPA', abv: 5.0, global_rating: 3.7, rating_count: 50 },
+        ]),
+      });
+      expect(outDot.kind).toBe('not_found');
+
+      const outTwoZeros = await lookupBeer({
+        brewery: 'Cydrownia',
+        name: 'Dzik Jabłko',
+        abv: 4.5,
+        search: fakeSearch(() => [
+          { bid: 9999022, beer_name: 'Dzik Jabłko 0.00', brewery_name: 'Cydrownia', style: 'Cider - Other', abv: null, global_rating: 3.1, rating_count: 40 },
+        ]),
+      });
+      expect(outTwoZeros.kind).toBe('not_found');
+    });
+
+    test('styleGate still sees contradictory 0.5% candidate and number-fallback rejects contradicting ABV (#485 review r2)', async () => {
+      const outStyle = await lookupBeer({
+        brewery: 'Example Brewery',
+        name: 'Orchard IPA',
+        abv: 5.0,
+        search: fakeSearch(() => [
+          { bid: 9999023, beer_name: 'Orchard Stout', brewery_name: 'Example Brewery', style: 'Stout', abv: 0.5, global_rating: 3.1, rating_count: 30 },
+          { bid: 9999024, beer_name: 'Orchard', brewery_name: 'Example Brewery', style: 'IPA', abv: 5.0, global_rating: 3.6, rating_count: 40 },
+        ]),
+      });
+      expect(outStyle.kind).toBe('not_found');
+
+      const outAbvFallback = await lookupBeer({
+        brewery: 'Example Brewery',
+        name: 'Amber Lager',
+        abv: 5.0,
+        search: fakeSearch(() => [
+          { bid: 9999025, beer_name: 'Amber Lager', brewery_name: 'Example Brewery', style: 'Lager', abv: 0.5, global_rating: 3.0, rating_count: 50 },
+          { bid: 9999026, beer_name: 'Amber Lager #2', brewery_name: 'Example Brewery', style: 'Lager', abv: 9.0, global_rating: 3.6, rating_count: 60 },
+        ]),
+      });
+      expect(outAbvFallback.kind).toBe('not_found');
+    });
+
+    test('cider detection rejects Stout - Cider Barrel-Aged, accepts inputStyle Cider on Other, and ignores digit-excluded 0.5% for singleton (#485 review r2)', async () => {
+      const outBarrel = await lookupBeer({
+        brewery: 'Example Brewery',
+        name: 'Donute',
+        abv: 8.0,
+        search: fakeSearch(() => [
+          { bid: 9999027, beer_name: 'Cider Donut', brewery_name: 'Example Brewery', style: 'Stout - Cider Barrel-Aged', abv: 8.0, global_rating: 3.9, rating_count: 100 },
+        ]),
+      });
+      expect(outBarrel.kind).toBe('not_found');
+
+      const outInputStyle = await lookupBeer({
+        brewery: 'Example Brewery',
+        name: 'Peare',
+        style: 'Cider',
+        abv: 5.0,
+        search: fakeSearch(() => [
+          { bid: 9999028, beer_name: 'Cider Pear', brewery_name: 'Example Brewery', style: 'Other', abv: 5.0, global_rating: 3.5, rating_count: 60 },
+        ]),
+      });
+      expect(outInputStyle.kind).toBe('matched');
+      assert(outInputStyle.kind === 'matched');
+      expect(outInputStyle.result.bid).toBe(9999028);
+
+      const outDigitExcluded = await lookupBeer({
+        brewery: 'Example Brewery',
+        name: 'Blackberry Nebuchadnezzar 2025',
+        abv: 5.0,
+        search: fakeSearch(() => [
+          { bid: 9999029, beer_name: 'Blackberry Trombone 2025', brewery_name: 'Example Brewery', style: 'Sour', abv: 5.0, global_rating: 3.5, rating_count: 40 },
+          { bid: 9999030, beer_name: 'Lime 2024', brewery_name: 'Example Brewery', style: 'Non-Alcoholic', abv: 0.5, global_rating: 3.1, rating_count: 20 },
+        ]),
+      });
+      expect(outDigitExcluded.kind).toBe('matched');
+      assert(outDigitExcluded.kind === 'matched');
+      expect(outDigitExcluded.result.bid).toBe(9999029);
     });
 
     test('matches Magick road Brewery / Cherry & dark grapes to Magic Road Fufty / Fifty - Cherry & Dark Grapes via curated alias (#814)', async () => {
@@ -4105,5 +4482,519 @@ describe('#664 numbered-series retry', () => {
       expect(out.candidates).toHaveLength(12);
       expect(out.candidates.map((c) => c.bid)).toEqual(candidates.map((c) => c.bid));
     });
+  });
+});
+
+describe('#927 trailing Ale/Fruit Ale suffix rescue', () => {
+  const mangoCandidates: SearchResult[] = [
+    {
+      bid: 4951287,
+      beer_name: 'Mango Fruit Ale',
+      brewery_name: 'Reden',
+      style: 'Fruit Beer',
+      abv: 5.6,
+      global_rating: 3.5,
+      rating_count: 263,
+    },
+    {
+      bid: 5879770,
+      beer_name: 'Ananas & Mango & Marakuja',
+      brewery_name: 'Reden',
+      style: 'Sour - Fruited',
+      abv: 5.5,
+      global_rating: 3.6,
+      rating_count: 23,
+    },
+    {
+      bid: 6215830,
+      beer_name: 'Mango Session Fruit Ale',
+      brewery_name: 'Reden',
+      style: 'IPA - Session',
+      abv: 4.5,
+      global_rating: 3.4,
+      rating_count: 12,
+    },
+    {
+      bid: 3402301,
+      beer_name: 'Mangomeda',
+      brewery_name: 'Minibrowar Reden',
+      style: 'Mead',
+      abv: 5.5,
+      global_rating: 3.7,
+      rating_count: 9,
+    },
+  ];
+
+  const piernikoweCandidates: SearchResult[] = [
+    {
+      bid: 5179531,
+      beer_name: 'Piernikowe Ale',
+      brewery_name: 'Browar Nowomiejski',
+      style: 'Spiced / Herbed Beer',
+      abv: 7.5,
+      global_rating: 3.4,
+      rating_count: 32,
+    },
+    {
+      bid: 6551432,
+      beer_name: 'Piernikowe Ale',
+      brewery_name: 'Browar Nowomiejski',
+      style: 'Other',
+      abv: null,
+      global_rating: 0,
+      rating_count: 1,
+    },
+  ];
+
+  test('rescues #68275 Reden Brewery / Mango 15° @ 5.6% to Mango Fruit Ale', async () => {
+    const out = await lookupBeer({
+      brewery: 'Reden Brewery',
+      name: 'Mango 15°',
+      abv: 5.6,
+      search: fakeSearch(() => mangoCandidates),
+    });
+    expect(out.kind).toBe('matched');
+    assert(out.kind === 'matched');
+    expect(out.result.bid).toBe(4951287);
+  });
+
+  test('rescues #68326 Nowomiejski Brewery / Piernikowe 18° @ 7.5% to Piernikowe Ale', async () => {
+    const out = await lookupBeer({
+      brewery: 'Nowomiejski Brewery',
+      name: 'Piernikowe 18°',
+      abv: 7.5,
+      search: fakeSearch(() => piernikoweCandidates),
+    });
+    expect(out.kind).toBe('matched');
+    assert(out.kind === 'matched');
+    expect(out.result.bid).toBe(5179531);
+  });
+
+  test('refuses when input ABV is missing (Piernikowe 18°)', async () => {
+    const out = await lookupBeer({
+      brewery: 'Nowomiejski Brewery',
+      name: 'Piernikowe 18°',
+      abv: null,
+      search: fakeSearch(() => piernikoweCandidates),
+    });
+    expect(out.kind).toBe('not_found');
+  });
+
+  test('refuses when ABV contradicts candidate (Mango 15° @ 4.5%)', async () => {
+    const out = await lookupBeer({
+      brewery: 'Reden Brewery',
+      name: 'Mango 15°',
+      abv: 4.5,
+      search: fakeSearch(() => [mangoCandidates[0], mangoCandidates[1]]),
+    });
+    expect(out.kind).toBe('not_found');
+  });
+
+  test('does not strip intermediate style tokens (Mango Session Fruit Ale)', async () => {
+    const out = await lookupBeer({
+      brewery: 'Reden Brewery',
+      name: 'Mango 15°',
+      abv: 4.5,
+      search: fakeSearch(() => [mangoCandidates[2], mangoCandidates[1]]),
+    });
+    expect(out.kind).toBe('not_found');
+  });
+
+  test('refuses cross-style match when STYLE_WORDS stripped a style token (Dead Guy IPA -> Dead Guy Ale)', async () => {
+    const out = await lookupBeer({
+      brewery: 'Rogue Ales',
+      name: 'Dead Guy IPA',
+      abv: 6.8,
+      search: fakeSearch(() => [
+        {
+          bid: 800001,
+          beer_name: 'Dead Guy Ale',
+          brewery_name: 'Rogue Ales',
+          style: 'Bock - Maibock',
+          abv: 6.8,
+          global_rating: 3.7,
+          rating_count: 50,
+        },
+        {
+          bid: 800002,
+          beer_name: 'Dead Guy Red',
+          brewery_name: 'Rogue Ales',
+          style: 'Red Ale',
+          abv: 6.8,
+          global_rating: 3.6,
+          rating_count: 40,
+        },
+      ]),
+    });
+    expect(out.kind).toBe('not_found');
+  });
+
+  test('preserves cross-style guard across #353 descriptor retry (Reden / Mango IPA)', async () => {
+    const queries: string[] = [];
+    const responses = new Map<string, SearchResult[]>([
+      ['Reden Mango IPA', []],
+      ['Reden Mango', mangoCandidates],
+    ]);
+    const search: BeerSearch = {
+      search: async (query: string) => {
+        queries.push(query);
+        return responses.get(query)!;
+      },
+    };
+    const out = await lookupBeer({
+      brewery: 'Reden Brewery',
+      name: 'Mango IPA',
+      abv: 5.6,
+      search,
+    });
+    expect(queries).toEqual(['Reden Mango IPA', 'Reden Mango']);
+    expect(out.kind).toBe('not_found');
+    assert(out.kind === 'not_found');
+    expect(out.candidates.map((c) => c.bid)).toEqual(mangoCandidates.map((c) => c.bid));
+  });
+
+  test('refuses ambiguous Mango Ale + Mango Fruit Ale when Stage 2a.5 ties', async () => {
+    const out = await lookupBeer({
+      brewery: 'Reden Brewery',
+      name: 'Mango 15°',
+      abv: 5.6,
+      search: fakeSearch(() => [
+        {
+          bid: 900001,
+          beer_name: 'Mango Ale',
+          brewery_name: 'Reden',
+          style: 'Fruit Beer',
+          abv: 5.6,
+          global_rating: 3.5,
+          rating_count: 100,
+        },
+        {
+          bid: 900002,
+          beer_name: 'Mango Gold',
+          brewery_name: 'Reden',
+          style: 'Blonde Ale',
+          abv: 5.0,
+          global_rating: 3.4,
+          rating_count: 80,
+        },
+        mangoCandidates[0],
+      ]),
+    });
+    expect(out.kind).toBe('not_found');
+  });
+
+  test('abstains in favour of direct candidate when both Islay Whisky Cask and Islay Whisky Cask Ale exist', async () => {
+    const out = await lookupBeer({
+      brewery: 'Browar Testowy',
+      name: 'Islay Whisky Cask',
+      abv: 7.4,
+      search: fakeSearch(() => [
+        {
+          bid: 59498,
+          beer_name: 'Islay Whisky Cask',
+          brewery_name: 'Browar Testowy',
+          style: 'Porter',
+          abv: 7.4,
+          global_rating: 3.9,
+          rating_count: 40,
+        },
+        {
+          bid: 59499,
+          beer_name: 'Islay Whisky Cask Ale (2022)',
+          brewery_name: 'Browar Testowy',
+          style: 'Strong Ale',
+          abv: 7.4,
+          global_rating: 3.8,
+          rating_count: 35,
+        },
+      ]),
+    });
+    expect(out.kind).toBe('matched');
+    assert(out.kind === 'matched');
+    expect(out.result.bid).toBe(59498);
+  });
+
+  test('refuses when tied direct 1-token candidates exist alongside trailing Ale candidate', async () => {
+    const out = await lookupBeer({
+      brewery: 'Browar Testowy',
+      name: 'Cask',
+      abv: 7.4,
+      search: fakeSearch(() => [
+        {
+          bid: 59501,
+          beer_name: 'Cask',
+          brewery_name: 'Browar Testowy',
+          style: 'Porter',
+          abv: 5.0,
+          global_rating: 3.9,
+          rating_count: 40,
+        },
+        {
+          bid: 59502,
+          beer_name: 'Cask',
+          brewery_name: 'Browar Testowy',
+          style: 'Stout',
+          abv: 5.0,
+          global_rating: 3.8,
+          rating_count: 35,
+        },
+        {
+          bid: 59503,
+          beer_name: 'Cask Ale',
+          brewery_name: 'Browar Testowy',
+          style: 'Strong Ale',
+          abv: 7.4,
+          global_rating: 3.8,
+          rating_count: 30,
+        },
+      ]),
+    });
+    expect(out.kind).toBe('not_found');
+  });
+
+  test('refuses alcohol-class mismatch (alcoholic input vs Non-Alcoholic Fruit Ale)', async () => {
+    const out = await lookupBeer({
+      brewery: 'Reden Brewery',
+      name: 'Mango 15°',
+      abv: 5.6,
+      search: fakeSearch(() => [
+        {
+          bid: 910001,
+          beer_name: 'Mango Fruit Ale',
+          brewery_name: 'Reden',
+          style: 'Non-Alcoholic - Fruited',
+          abv: 5.6,
+          global_rating: 3.5,
+          rating_count: 120,
+        },
+      ]),
+    });
+    expect(out.kind).toBe('not_found');
+  });
+  test('refuses non-finite (NaN) input ABV', async () => {
+    const out = await lookupBeer({
+      brewery: 'Nowomiejski Brewery',
+      name: 'Piernikowe 18°',
+      abv: Number.NaN,
+      search: fakeSearch(() => piernikoweCandidates),
+    });
+    expect(out.kind).toBe('not_found');
+  });
+
+  test('refuses candidate with non-finite (NaN) ABV', async () => {
+    const out = await lookupBeer({
+      brewery: 'Nowomiejski Brewery',
+      name: 'Piernikowe 18°',
+      abv: 7.5,
+      search: fakeSearch(() => [
+        { ...piernikoweCandidates[0], abv: Number.NaN },
+        piernikoweCandidates[1],
+      ]),
+    });
+    expect(out.kind).toBe('not_found');
+  });
+
+  test('abstains after #271 head retry when direct original-name candidate is in pool', async () => {
+    const queries: string[] = [];
+    const retryPool: SearchResult[] = [
+      {
+        bid: 920001,
+        beer_name: 'Mango, Raspberry',
+        brewery_name: 'Reden',
+        style: 'Sour - Fruited',
+        abv: 5.6,
+        global_rating: 3.6,
+        rating_count: 50,
+      },
+      {
+        bid: 920002,
+        beer_name: 'Mango Ale',
+        brewery_name: 'Reden',
+        style: 'Fruit Beer',
+        abv: 5.6,
+        global_rating: 3.6,
+        rating_count: 50,
+      },
+      {
+        bid: 920003,
+        beer_name: 'Mango Gold',
+        brewery_name: 'Reden',
+        style: 'Blonde Ale',
+        abv: 5.0,
+        global_rating: 3.5,
+        rating_count: 40,
+      },
+    ];
+    const responses = new Map<string, SearchResult[]>([
+      ['Reden Mango, Raspberry', []],
+      ['Reden Mango', retryPool],
+    ]);
+    const search: BeerSearch = {
+      search: async (query: string) => {
+        queries.push(query);
+        return responses.get(query)!;
+      },
+    };
+    const out = await lookupBeer({
+      brewery: 'Reden Brewery',
+      name: 'Mango, Raspberry',
+      abv: 5.6,
+      search,
+    });
+    expect(queries).toEqual(['Reden Mango, Raspberry', 'Reden Mango']);
+    expect(out.kind).toBe('not_found');
+  });
+
+  test('matches Orchard Fruit -> Orchard Fruit Ale even when Orchard Fruit Fruit Ale is absent/ambiguous', async () => {
+    const out = await lookupBeer({
+      brewery: 'Browar Testowy',
+      name: 'Orchard Fruit',
+      abv: 5.5,
+      search: fakeSearch(() => [
+        {
+          bid: 930001,
+          beer_name: 'Orchard Fruit Ale',
+          brewery_name: 'Browar Testowy',
+          style: 'Fruit Beer',
+          abv: 5.5,
+          global_rating: 3.6,
+          rating_count: 40,
+        },
+        {
+          bid: 930002,
+          beer_name: 'Orchard Fruit Fruit Ale',
+          brewery_name: 'Browar Testowy',
+          style: 'Fruit Beer',
+          abv: 5.5,
+          global_rating: 3.5,
+          rating_count: 40,
+        },
+        {
+          bid: 930004,
+          beer_name: 'Orchard Fruit Red',
+          brewery_name: 'Browar Testowy',
+          style: 'Fruit Beer',
+          abv: 5.0,
+          global_rating: 3.4,
+          rating_count: 30,
+        },
+      ]),
+    });
+    expect(out.kind).toBe('not_found');
+
+    const singleOut = await lookupBeer({
+      brewery: 'Browar Testowy',
+      name: 'Orchard Fruit',
+      abv: 5.5,
+      search: fakeSearch(() => [
+        {
+          bid: 930001,
+          beer_name: 'Orchard Fruit Ale',
+          brewery_name: 'Browar Testowy',
+          style: 'Fruit Beer',
+          abv: 5.5,
+          global_rating: 3.6,
+          rating_count: 40,
+        },
+        {
+          bid: 930003,
+          beer_name: 'Orchard Fruit Honey',
+          brewery_name: 'Browar Testowy',
+          style: 'Fruit Beer',
+          abv: 5.5,
+          global_rating: 3.5,
+          rating_count: 40,
+        },
+      ]),
+    });
+    expect(singleOut.kind).toBe('matched');
+    assert(singleOut.kind === 'matched');
+    expect(singleOut.result.bid).toBe(930001);
+  });
+
+  test('refuses trailing Ale match after #271 head retry drops explicit flavour (Orchard Fruit, Raspberry)', async () => {
+    const queries: string[] = [];
+    const retryPool: SearchResult[] = [
+      {
+        bid: 930001,
+        beer_name: 'Orchard Fruit Ale',
+        brewery_name: 'Browar Testowy',
+        style: 'Fruit Beer',
+        abv: 5.5,
+        global_rating: 3.6,
+        rating_count: 40,
+      },
+      {
+        bid: 930003,
+        beer_name: 'Orchard Fruit Honey',
+        brewery_name: 'Browar Testowy',
+        style: 'Fruit Beer',
+        abv: 5.5,
+        global_rating: 3.5,
+        rating_count: 40,
+      },
+    ];
+    const responses = new Map<string, SearchResult[]>([
+      ['Testowy Orchard Fruit, Raspberry', []],
+      ['Testowy Orchard Fruit', retryPool],
+    ]);
+    const search: BeerSearch = {
+      search: async (query: string) => {
+        queries.push(query);
+        return responses.get(query)!;
+      },
+    };
+    const out = await lookupBeer({
+      brewery: 'Browar Testowy',
+      name: 'Orchard Fruit, Raspberry',
+      abv: 5.5,
+      search,
+    });
+    expect(queries).toEqual(['Testowy Orchard Fruit, Raspberry', 'Testowy Orchard Fruit']);
+    expect(out.kind).toBe('not_found');
+  });
+});
+
+describe('#953 abbreviated <N>Y anniversary tokens', () => {
+  test('matches 10Y Recovery 40° to 10 Years: Recovery (bid 6728577)', async () => {
+    const search = fakeSearch(() => [
+      {
+        bid: 6728577,
+        beer_name: '10 Years: Recovery',
+        brewery_name: 'Moersleutel Craft Brewery',
+        style: 'Stout - Imperial / Double',
+        abv: 14,
+        global_rating: 4.15,
+        rating_count: 3403,
+      },
+    ]);
+    const out = await lookupBeer({
+      brewery: 'Moersleutel Brewery',
+      name: '10Y Recovery 40°',
+      abv: 14.0,
+      search,
+    });
+    expect(out).toMatchObject({ kind: 'matched', result: { bid: 6728577 } });
+  });
+
+  test('rejects mismatched anniversary year (10Y vs 12 Years) at matching ABV', async () => {
+    const search = fakeSearch(() => [
+      {
+        bid: 6728577,
+        beer_name: '12 Years: Recovery',
+        brewery_name: 'Moersleutel Craft Brewery',
+        style: 'Stout - Imperial / Double',
+        abv: 14,
+        global_rating: 4.15,
+        rating_count: 3403,
+      },
+    ]);
+    const out = await lookupBeer({
+      brewery: 'Moersleutel Brewery',
+      name: '10Y Recovery 40°',
+      abv: 14.0,
+      search,
+    });
+    expect(out.kind).toBe('not_found');
   });
 });

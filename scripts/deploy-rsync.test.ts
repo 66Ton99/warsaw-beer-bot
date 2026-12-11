@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'vitest';
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -65,6 +66,9 @@ describe('deploy rsync payload', () => {
       write(join(source, path));
     }
     write(join(destination, 'tmp/stale.db'));
+    // The data-agent's revision marker from the previous deploy: rsync must remove it, so a deploy
+    // by any version of deploy.sh (one that never writes it, after a rollback) leaves no stale sha.
+    write(join(destination, 'dist/REVISION'), `${'a'.repeat(40)}\n`);
 
     executable(
       join(fakeBin, 'sudo'),
@@ -81,6 +85,8 @@ describe('deploy rsync payload', () => {
     );
     executable(join(fakeBin, 'git'), '#!/usr/bin/env bash\necho dirty\n');
     executable(join(fakeBin, 'journalctl'), '#!/usr/bin/env bash\nexit 0\n');
+    // deploy.sh asks `systemctl cat wbb-data-agent.service`; never the host's real systemctl.
+    executable(join(fakeBin, 'systemctl'), '#!/usr/bin/env bash\nexit 1\n');
     executable(join(source, 'deploy/record-deployed.sh'), '#!/usr/bin/env bash\nexit 0\n');
     const result = spawnSync('bash', ['deploy/deploy.sh'], {
       cwd: source,
@@ -96,9 +102,11 @@ describe('deploy rsync payload', () => {
 
     expect(result.stderr).toBe('');
     expect(result.status).toBe(0);
+    expect(existsSync(join(destination, 'dist/REVISION'))).toBe(false);
     expect(filesBelow(destination).sort()).toEqual([
       'deploy/README.md',
       'deploy/autodeploy.sh',
+      'deploy/data-agent.env.example',
       'deploy/db-snapshot.sh',
       'deploy/deploy.sh',
       'deploy/image/Dockerfile',
@@ -113,6 +121,7 @@ describe('deploy rsync payload', () => {
       'deploy/image/start-check.cjs',
       'deploy/image/warsaw-beer-bot.container',
       'deploy/install-autodeploy.sh',
+      'deploy/install-data-agent.sh',
       'deploy/install-host-patch-collector.sh',
       'deploy/install-host-patching.sh',
       'deploy/install-image.sh',
@@ -188,12 +197,14 @@ describe('deploy rsync payload', () => {
       'deploy/rsync-filter',
       'deploy/ships.sh',
       'deploy/sudoers.d/warsaw-beer-bot',
+      'deploy/sudoers.d/wbb-data-agent',
       'deploy/sudoers.d/wbb-image',
       'deploy/sudoers.d/wbb-release',
       'deploy/trial-migrate.cjs',
       'deploy/warsaw-beer-bot.service',
       'deploy/wbb-autodeploy.service',
       'deploy/wbb-autodeploy.timer',
+      'deploy/wbb-data-agent.service',
       'deploy/wbb-host-patch.service',
       'deploy/wbb-host-patch.timer',
       'deploy/wbb-reboot-request.path',

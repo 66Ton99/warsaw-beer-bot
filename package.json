@@ -17,11 +17,18 @@
     "rearm-matcher-bug-orphans": "tsx scripts/rearm-matcher-bug-orphans.ts",
     "adjudicate": "tsx scripts/adjudicate-runner.ts",
     "close-orphan-issue": "tsx scripts/close-orphan-issue.ts",
+    "data-agent": "NODE_USE_ENV_PROXY=1 tsx scripts/data-agent-client/cli.ts",
+    "replay:links": "NODE_USE_ENV_PROXY=1 tsx scripts/replay/cli.ts links",
+    "replay:diff": "NODE_USE_ENV_PROXY=1 tsx scripts/replay/cli.ts diff",
+    "replay:issue": "NODE_USE_ENV_PROXY=1 tsx scripts/replay/cli.ts issue",
+    "replay:issue-diff": "NODE_USE_ENV_PROXY=1 tsx scripts/replay/cli.ts issue-diff",
     "pin-match": "tsx scripts/pin-match.ts",
     "repair-legacy-card": "tsx scripts/repair-legacy-card.ts",
     "dispose-legacy-orphan": "tsx scripts/dispose-legacy-orphan.ts",
     "retire-resolved-orphans": "tsx scripts/retire-resolved-orphans.ts",
     "cluster-triage": "tsx scripts/cluster-triage-issues.ts",
+    "decisions:check-remap": "tsx scripts/decisions/check-remap.ts",
+    "decisions:lint": "tsx scripts/decisions/lint.ts",
     "render-docs": "tsx scripts/render-docs.ts",
     "cws:auth": "tsx scripts/cws-auth-bootstrap.ts",
     "release:store": "npm --prefix extension run package:store && tsx scripts/publish-store-release.ts"
@@ -34,7 +41,8 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.12.0",
+    "@a2a-js/sdk": "1.3.0",
+    "@anthropic-ai/sdk": "^1.16.0",
     "@hono/node-server": "^2.1.11",
     "@hono/zod-validator": "^0.9.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -42,27 +50,32 @@
     "cheerio": "^1.2.0",
     "csv-parse": "^7.0.3",
     "dotenv": "^18.0.10",
+    "express": "5.3.0",
     "fast-fuzzy": "^1.12.0",
-    "hono": "^4.13.20",
+    "hono": "^4.13.23",
     "node-cron": "^4.6.0",
     "p-queue": "^10.0.0",
     "pino": "^10.4.0",
     "stream-json": "^3.9.0",
     "telegraf": "^4.16.3",
     "tsx": "^4.23.15",
-    "undici": "^8.13.1",
+    "undici": "^8.14.0",
     "yauzl": "^3.4.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
-    "@types/node": "^26.6.6",
+    "@types/express": "5.0.6",
+    "@types/node": "^26.6.11",
     "@types/node-cron": "^3.0.11",
     "@types/yauzl": "^3.4.0",
-    "@ysilvestrov/detent": "0.5.1",
-    "marked": "^18.2.1",
+    "@ysilvestrov/detent": "0.6.2",
+    "marked": "^18.4.0",
     "ts-node": "^10.9.2",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "css-what": "^8.1.0"
   }
 }

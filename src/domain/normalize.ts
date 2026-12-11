@@ -23,6 +23,8 @@ export const BREWERY_NOISE = new Set([
   'nanobrowar', 'nanobrowary', 'nanobryggeri', 'minipivovar',
   // Descriptor in "<brand> Family Brewery"; never the load-bearing brand token (#309).
   'family',
+  // Polish venue-type prefix ("Restauracja Tabun" -> "Tabun", #919).
+  'restauracja',
 ]);
 
 // Brands whose Untappd-registered name glues together a token that BREWERY_NOISE
@@ -171,8 +173,25 @@ export function stripLegalForm(s: string): string {
   return out.replace(/\s+/g, ' ').trim();
 }
 
+// #953: Expand abbreviated anniversary year token `<N>Y` (1..99) to `<N> years` so
+// shop labels like `10Y Recovery 40°` match Untappd's `10 Years: Recovery` in both
+// `normalizeName` and `digitIdentity` without altering `cleanSearchQuery`.
+const ANNIV_BOUNDARY_BEFORE = '(?<![\\p{L}\\p{N}]|\\p{L}\\p{M}+|\\p{N}[.,])';
+const ANNIV_BOUNDARY_AFTER_CORE = '(?![\\p{L}\\p{N}]|(?![\\uFE00-\\uFE0F])\\p{M})';
+const ANNIV_BOUNDARY_AFTER = `(?![\\p{L}\\p{N}]|(?![\\uFE00-\\uFE0F])\\p{M}|[.,]\\p{N}(?!\\d*\\s*(?:years?|y)${ANNIV_BOUNDARY_AFTER_CORE}))`;
+const ANNIVERSARY_YEAR_ABBREV = new RegExp(`${ANNIV_BOUNDARY_BEFORE}([1-9]\\d?)y${ANNIV_BOUNDARY_AFTER}`, 'giu');
+const ANNIVERSARY_YEAR = new RegExp(`${ANNIV_BOUNDARY_BEFORE}([1-9]\\d?)\\s*(?:years?|y)${ANNIV_BOUNDARY_AFTER}`, 'giu');
+
+export function expandAnniversaryYearAbbrev(s: string): string {
+  return s.replace(ANNIVERSARY_YEAR_ABBREV, ' $1 years ');
+}
+
+export function extractAnniversaryYears(s: string): string[] {
+  return [...new Set([...s.matchAll(ANNIVERSARY_YEAR)].map((m) => m[1]))].sort();
+}
+
 export function normalizeName(s: string): string {
-  const tokens = baseNormalize(preserveDecimalIdentifiers(stripSearchNoise(s)))
+  const tokens = baseNormalize(expandAnniversaryYearAbbrev(preserveDecimalIdentifiers(stripSearchNoise(s))))
     .split(' ')
     .filter((t) => t && !STYLE_WORDS.has(t) && !SPEC_LABEL_WORDS.has(t) && !isNumericNoise(t));
   return tokens.join(' ');
@@ -238,7 +257,7 @@ export function stripSearchNoise(s: string): string {
 }
 
 // Query-only token cleanup. NOT used by normalizeName, so matching normalization is unchanged
-// (keeping it out of stripSearchNoise is deliberate — see the #295 design doc). Two rules:
+// (keeping it out of stripSearchNoise is deliberate — see the #295 design doc). Three rules:
 //  1. Delete a period unless it sits between two digits: "Vol." -> "Vol", "V.S.O.J." -> "VSOJ",
 //     while "3.0" is preserved. Deleting (not spacing) is required — Algolia zeroes "V S O J"
 //     but matches "VSOJ"; and a glued Untappd record like "Vol.30" only matches once the query
@@ -246,10 +265,14 @@ export function stripSearchNoise(s: string): string {
 //  2. Strip a standalone calendar-year token (19xx/20xx). Algolia ANDs terms and Untappd stores
 //     vintages parenthetically, so a bare year over-constrains the search to zero. Mirrors
 //     extractYear's year definition; the matcher already treats years as non-identity.
+//  3. #896: split a digit glued to a letter-prefixed `%` (`Turbo%2` -> `Turbo% 2`). `%` is part of a brand
+//     (Birbant's non-alcoholic `Turbo%`, `HERO%`) and Algolia returns nothing for the glued token; a lone digit
+//     then leaves the query (#350) and the digit filter tells the series apart.
 export function stripQueryTokenNoise(s: string): string {
   return s
     .replace(/(?<!\d)\.|\.(?!\d)/g, '')
     .replace(/(?<!#)\b(?:19|20)\d{2}\b/g, ' ')
+    .replace(/(\p{L})%(?=\d)/gu, '$1% ')
     .replace(/\s+/g, ' ')
     .trim();
 }

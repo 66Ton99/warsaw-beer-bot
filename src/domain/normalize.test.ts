@@ -399,6 +399,21 @@ describe("'family' brewery noise (#309)", () => {
   });
 });
 
+describe("'restauracja' venue-prefix noise (#919)", () => {
+  test('restauracja is dropped so Restauracja Tabun == Tabun and Salio Browar & Restauracja == salio', () => {
+    expect(normalizeBrewery('Restauracja Tabun')).toBe('tabun');
+    expect(normalizeBrewery('Tabun')).toBe('tabun');
+    expect(normalizeBrewery('Salio Browar & Restauracja')).toBe('salio');
+  });
+  test('restauracja is dropped from search query brand tokens', () => {
+    expect(cleanSearchQuery('Restauracja Tabun', 'Angielski Sad')).toBe('Tabun Angielski Sad');
+    expect(cleanSearchQuery('Salio Browar & Restauracja', 'Wild Horses: Malina')).toBe('Salio Wild Horses: Malina');
+  });
+  test('restauracja in beer name is also dropped by BREWERY_NOISE (documented trade-off)', () => {
+    expect(cleanSearchQuery('Tabun', 'Restauracja Sad')).toBe('Tabun Sad');
+  });
+});
+
 describe('AleBrowar brand glue (#327)', () => {
   // Untappd registers the brand as the single token "AleBrowar" (-> "alebrowar").
   // Shops write it spaced ("ALE BROWAR"), so `browar` becomes a droppable
@@ -649,5 +664,68 @@ describe('#664 search series markers', () => {
     ['Pinta', 'n Beer', 'Pinta Beer'],
   ])('%s / %s', (brewery, name, expected) => {
     expect(cleanSearchQuery(brewery, name)).toBe(expected);
+  });
+});
+
+// #896: `%` is part of Birbant's non-alcoholic brand (`Turbo%`, `HERO%`); a series digit glued to it zeroes the
+// Untappd query (`BIRBANT Turbo%2` → 0 hits, `BIRBANT Turbo%` → `TURBO% II`). Query only.
+describe('#896 glued %<digit> in the query', () => {
+  test('a digit glued to a letter-prefixed % is split off', () => {
+    expect(stripQueryTokenNoise('Turbo%2')).toBe('Turbo% 2');
+    expect(stripQueryTokenNoise('Turbo%12')).toBe('Turbo% 12');
+  });
+  test('the split-off single digit then leaves the query (#350)', () => {
+    expect(searchQueryLadder('BIRBANT Brewery', 'Turbo%2')).toEqual(['BIRBANT Turbo%']);
+    expect(searchQueryLadder('BIRBANT Brewery', 'Kolo%3 IPA')).toEqual(['BIRBANT Kolo% IPA']);
+  });
+  test('a two-digit series number stays in the query', () => {
+    expect(searchQueryLadder('BIRBANT Brewery', 'Turbo%12')).toEqual(['BIRBANT Turbo% 12']);
+  });
+  test('% without a following digit, and a bare %<digit>, are unchanged', () => {
+    expect(stripQueryTokenNoise('HERO% Hazy IPA')).toBe('HERO% Hazy IPA');
+    expect(stripQueryTokenNoise('Mix %5')).toBe('Mix %5');
+  });
+  test('ABV is still removed before the query rule sees it', () => {
+    expect(searchQueryLadder('BIRBANT Brewery', 'Turbo 4.5%')).toEqual(['BIRBANT Turbo']);
+    expect(searchQueryLadder('BIRBANT Brewery', 'Turbo <0,5%')).toEqual(['BIRBANT Turbo']);
+  });
+  test('the matching normalizer is untouched', () => {
+    expect(normalizeName('Turbo%2')).toBe('turbo');
+  });
+});
+
+describe('<N>Y anniversary token expansion (#953)', () => {
+  test('expands 1..99 Y tokens identically to Years in normalizeName', () => {
+    expect(normalizeName('10Y Recovery 40°')).toBe('years recovery');
+    expect(normalizeName('10 Years: Recovery')).toBe('years recovery');
+    expect(normalizeName('(10Y) Recovery')).toBe('years recovery');
+    expect(normalizeName('3Y Anniversary Beer')).toBe('years anniversary beer');
+    expect(normalizeName('1Y')).toBe('years');
+    expect(normalizeName('99Y')).toBe('years');
+  });
+
+  test('leaves boundary tokens untouched in normalizeName', () => {
+    expect(normalizeName('0Y')).toBe('0y');
+    expect(normalizeName('05Y')).toBe('05y');
+    expect(normalizeName('100Y')).toBe('100y');
+    expect(normalizeName('2024Y')).toBe('2024y');
+    expect(normalizeName('WFP10Y')).toBe('wfp10y');
+    expect(normalizeName('1.5y')).toBe('5y');
+    expect(normalizeName('10y.5')).toBe('10y');
+    expect(normalizeName('10yo')).toBe('10yo');
+    expect(normalizeName('Café10Y')).toBe('cafe10y');
+    expect(normalizeName('Cafe\u030110Y')).toBe('cafe10y');
+  });
+
+  test('expands <N>Y after non-decimal comma/period separators', () => {
+    expect(normalizeName('Recovery,10Y')).toBe('recovery years');
+    expect(normalizeName('Recovery,10 Years')).toBe('recovery years');
+    expect(normalizeName('Recovery.10Y')).toBe('recovery years');
+    expect(normalizeName('Recovery ❤️10Y')).toBe('recovery years');
+    expect(normalizeName('Recovery,10Y,12Y')).toBe('recovery years years');
+  });
+
+  test('leaves cleanSearchQuery unchanged for <N>Y inputs', () => {
+    expect(cleanSearchQuery('Moersleutel Brewery', '10Y Recovery 40°')).toBe('Moersleutel 10Y Recovery');
   });
 });

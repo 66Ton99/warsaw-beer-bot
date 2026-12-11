@@ -27,6 +27,8 @@ import { nameIdentity, candidateIdentity, identityAllowsApprox, type NameIdentit
 import { isMovedLetterName } from './moved-letter';
 import { isColonPrefixTailMatch, extractColonTails } from './colon-prefix';
 import { digitIdentity, readNameDigits, type NameDigits } from './digit-identity';
+import { seriesBannerBrand } from './series-banner';
+import { styleGateFor } from './style-veto';
 
 const NAME_FUZZY_THRESHOLD = 0.85;
 const NEAR_TOKEN_SIM = 0.75;
@@ -98,15 +100,24 @@ function numberedSeriesHead(name: string, brewery: string): string | null {
   return head;
 }
 
-// #353: Guards on the descriptor-retry path. An input with a non-alcoholic descriptor or ABV <= 0.7
-// must never match an alcoholic candidate (>= 2.0%) and vice versa.
-const NON_ALCOHOLIC_REGEX = /\b(?:bezalkoholow\w*|non[- ]?alcoholic|alkofrei|alkoholfrei|nealko|0[,.]0%?|zero)\b/i;
+// #353 / #485: Guards across matchAgainst and descriptor-retry paths. An input with a
+// non-alcoholic descriptor or ABV <= 0.7 must never match an alcoholic candidate (>= 2.0%)
+// and vice versa. Lookaround prevents decimal strengths ("5.0%") and alphanumeric tokens ("v0.0beta")
+// from matching zero-strength markers while allowing "0 %", "0.00", and sentence punctuation ("0.0.").
+const NON_ALCOHOLIC_REGEX =
+  /(?:\b(?:bezalkoholow\w*|non[- ]?alcoholic|alkofrei|alkoholfrei|nealko|zero)\b|(?<![\p{L}\d.,])0(?:[,.]0+)?\s*%|(?<![\p{L}\d.,])0[,.]0+(?![\p{L}\d]|[.,]\d))/iu;
+// Candidate names with unknown ABV must not treat bare "zero" (e.g. "Zero Gravity Conehead", #484)
+// as non-alcoholic, while still matching "0 %"/"0.0"/"0.00".
+const NON_ALCOHOLIC_CANDIDATE_NAME_REGEX =
+  /(?:\b(?:bezalkoholow\w*|non[- ]?alcoholic|alkofrei|alkoholfrei|nealko)\b|(?<![\p{L}\d.,])0(?:[,.]0+)?\s*%|(?<![\p{L}\d.,])0[,.]0+(?![\p{L}\d]|[.,]\d))/iu;
 
 function isAlcoholClassMismatch(inputAbv: number | null | undefined, rawName: string, cand: SearchResult): boolean {
   const isInputNonAlco = (inputAbv != null && Number.isFinite(inputAbv) && inputAbv <= 0.7) || NON_ALCOHOLIC_REGEX.test(rawName);
   const isCandNonAlco =
     (cand.abv != null && Number.isFinite(cand.abv) && cand.abv > 0 && cand.abv <= 0.7) ||
-    (cand.style != null && NON_ALCOHOLIC_REGEX.test(cand.style));
+    (cand.style != null && NON_ALCOHOLIC_REGEX.test(cand.style)) ||
+    ((cand.abv == null || !Number.isFinite(cand.abv) || cand.abv <= 0) &&
+      NON_ALCOHOLIC_CANDIDATE_NAME_REGEX.test(cand.beer_name));
 
   if (isInputNonAlco && cand.abv != null && Number.isFinite(cand.abv) && cand.abv >= 2.0) return true;
   if (!isInputNonAlco && inputAbv != null && Number.isFinite(inputAbv) && inputAbv >= 2.0 && isCandNonAlco) return true;
@@ -452,47 +463,115 @@ export function hasLongSharedToken(a: string[], b: string[]): boolean {
   );
 }
 
-function nearNameScore(targetValue: string, candidate: SearchResult, singletonStrictPool: boolean): number | null {
-  const targetTokens = nameTokens(targetValue);
-  if (targetTokens.length === 0) return null;
+const CIDER_CATEGORY_TOKENS = new Set(['cydr', 'cider']);
+const CIDER_STYLE_REGEX = /^(?:cider|cydr)\b/i;
+const CIDER_PRODUCER_REGEX = /\b(?:cider|cydr|cydrownia)\b/i;
+
+function isCiderCandidate(cand: SearchResult, inputStyle?: string | null, inputBrewery?: string): boolean {
+  const candStyle = cand.style?.trim() ?? '';
+  if (candStyle !== '' && candStyle.toLowerCase() !== 'other') {
+    return CIDER_STYLE_REGEX.test(candStyle);
+  }
+  if (inputStyle && CIDER_STYLE_REGEX.test(inputStyle.trim())) return true;
+  return CIDER_PRODUCER_REGEX.test(cand.brewery_name) || (inputBrewery != null && CIDER_PRODUCER_REGEX.test(inputBrewery));
+}
+
+function stripCiderCategory(norm: string): string | null {
+  const tokens = norm.split(' ').filter(Boolean);
+  const kept = tokens.filter((t) => !CIDER_CATEGORY_TOKENS.has(t));
+  if (kept.length === 0 || kept.length === tokens.length) return null;
+  return kept.join(' ');
+}
+
+function addCandidateVariant(variants: Map<string, number>, value: string, strippedPenaltyTokens: number): void {
+  const existing = variants.get(value);
+  if (existing === undefined || strippedPenaltyTokens < existing) {
+    variants.set(value, strippedPenaltyTokens);
+  }
+}
+
+function nearNameScore(
+  targetValue: string,
+  candidate: SearchResult,
+  singletonStrictPool: boolean,
+  confirmedBrandAliases: readonly string[] = [],
+  stripCider = false,
+): number | null {
+  if (nameTokens(targetValue).length === 0) return null;
+
+  const targetVariants = [targetValue];
+  if (stripCider) {
+    const strippedTarget = stripCiderCategory(targetValue);
+    if (strippedTarget && nameTokens(strippedTarget).length > 0) {
+      targetVariants.push(strippedTarget);
+    }
+  }
 
   const candidateNameNorm = normalizeName(candidate.beer_name);
   const candidateBreweryNorm = normalizeBrewery(candidate.brewery_name);
-  const candidateVariants = new Set([
-    candidateNameNorm,
-    stripBreweryFromName(candidateNameNorm, candidateBreweryNorm),
-    candIdentValue(candidate),
-  ]);
+  const candId = candIdentValue(candidate);
+  const candidateVariants = new Map<string, number>();
+  addCandidateVariant(candidateVariants, candidateNameNorm, 0);
+  addCandidateVariant(candidateVariants, stripBreweryFromName(candidateNameNorm, candidateBreweryNorm), 0);
+  addCandidateVariant(candidateVariants, candId, 0);
+
+  if (confirmedBrandAliases.length > 0) {
+    for (const base of new Set([candidateNameNorm, candId])) {
+      const baseLen = nameTokens(base).length;
+      for (const alias of confirmedBrandAliases) {
+        const stripped = stripBreweryFromName(base, alias);
+        if (stripped !== base) {
+          const penaltyTokens = Math.max(1, baseLen - nameTokens(stripped).length);
+          addCandidateVariant(candidateVariants, stripped, penaltyTokens);
+        }
+      }
+    }
+  }
+
+  if (stripCider) {
+    for (const [variant, penaltyTokens] of [...candidateVariants.entries()]) {
+      const strippedCandidate = stripCiderCategory(variant);
+      if (strippedCandidate) {
+        addCandidateVariant(candidateVariants, strippedCandidate, penaltyTokens);
+      }
+    }
+  }
 
   let best: number | null = null;
-  for (const variant of candidateVariants) {
-    const candidateTokens = nameTokens(variant);
-    if (candidateTokens.length === 0) continue;
+  for (const targetVariant of targetVariants) {
+    const targetTokens = nameTokens(targetVariant);
+    if (targetTokens.length === 0) continue;
 
-    let targetCovered = coverageScore(targetTokens, candidateTokens);
-    // #746: A single-token target must match its candidate counterpart exactly if the candidate has extra tokens;
-    // a fuzzy typo combined with extra tokens (e.g. `jozsef` -> `10th Anniversary Collab: Josef`) is never a near-match.
-    if (targetTokens.length === 1 && candidateTokens.length > 1 && targetCovered != null && targetCovered < 1.0) {
-      targetCovered = null;
-    }
-    if (targetCovered != null) {
-      const extraPenalty = Math.max(0, candidateTokens.length - targetTokens.length) * 0.03;
-      const score = targetCovered - extraPenalty;
-      best = best == null ? score : Math.max(best, score);
-    }
+    for (const [variant, strippedAliasTokens] of candidateVariants.entries()) {
+      const candidateTokens = nameTokens(variant);
+      if (candidateTokens.length === 0) continue;
+      const aliasPenalty = strippedAliasTokens * 0.03;
 
-    const candidateCovered = coverageScore(candidateTokens, targetTokens);
-    if (candidateCovered != null) {
-      const extraPenalty = Math.max(0, targetTokens.length - candidateTokens.length) * 0.03;
-      const score = candidateCovered - extraPenalty;
-      best = best == null ? score : Math.max(best, score);
-    }
+      let targetCovered = coverageScore(targetTokens, candidateTokens);
+      // #746: A single-token target must match its candidate counterpart exactly if the candidate has extra tokens;
+      // a fuzzy typo combined with extra tokens (e.g. `jozsef` -> `10th Anniversary Collab: Josef`) is never a near-match.
+      if (targetTokens.length === 1 && candidateTokens.length > 1 && targetCovered != null && targetCovered < 1.0) {
+        targetCovered = null;
+      }
+      if (targetCovered != null) {
+        const extraPenalty = Math.max(0, candidateTokens.length - targetTokens.length) * 0.03 + aliasPenalty;
+        const score = targetCovered - extraPenalty;
+        best = best == null ? score : Math.max(best, score);
+      }
 
-    // Last resort for reviewed one-candidate search results: the brewery gate is
-    // strict and the names share a distinctive long token, but each side has one
-    // extra descriptor ("Lagerbier ungespundet" vs "Schammelsdorfer Lagerbier").
-    if (singletonStrictPool && hasLongSharedToken(targetTokens, candidateTokens)) {
-      best = best == null ? 0.7 : Math.max(best, 0.7);
+      const candidateCovered = coverageScore(candidateTokens, targetTokens);
+      if (candidateCovered != null) {
+        const extraPenalty = Math.max(0, targetTokens.length - candidateTokens.length) * 0.03 + aliasPenalty;
+        const score = candidateCovered - extraPenalty;
+        best = best == null ? score : Math.max(best, score);
+      }
+
+      // Last resort for reviewed one-candidate search results: the brewery gate is
+      // strict and the names share a distinctive long token, but each side has one
+      // extra descriptor ("Lagerbier ungespundet" vs "Schammelsdorfer Lagerbier").
+      if (singletonStrictPool && hasLongSharedToken(targetTokens, candidateTokens)) {
+        best = best == null ? 0.7 : Math.max(best, 0.7);
+      }
     }
   }
 
@@ -714,6 +793,49 @@ export async function lookupBeer(
     }
     return hits.size === 1 ? [...hits.values()][0] : null;
   };
+  // #927: Narrow refusal refinement for bare non-style stems (`Mango 15°` -> `Mango Fruit Ale`,
+  // `Piernikowe 18°` -> `Piernikowe Ale`) when Stage 2a.5 ties or misses. Checks `identityName`
+  // so an explicit stripped style word (`IPA`, `Lager`, ...) remains protected even after retries.
+  const styleAleSuffixRescue = (pool: SearchResult[]): SearchResult | null => {
+    if (abv == null || !Number.isFinite(abv)) return null;
+    const breweryNorm = normalizeBrewery(brewery);
+    const origIdent = nameIdentity(identityName, breweryNorm);
+    if (origIdent.restored || origIdent.value === '') return null;
+    const origClean = stripBreweryFromName(baseNormalize(stripSearchNoise(identityName)), breweryNorm);
+    if (origClean !== origIdent.value) return null;
+
+    const ident = nameIdentity(name, breweryNorm);
+    if (ident.restored || ident.value === '') return null;
+    const cleanInput = stripBreweryFromName(baseNormalize(stripSearchNoise(name)), breweryNorm);
+    if (cleanInput !== ident.value || ident.value !== origIdent.value) return null;
+
+    if (pool.some((result) => {
+      const candNorm = baseNormalize(stripSearchNoise(result.beer_name));
+      const candId = candIdent(result).value;
+      const stripped = stripBreweryFromName(candNorm, normalizeBrewery(result.brewery_name));
+      return candNorm === ident.value || candId === ident.value || stripped === ident.value;
+    })) {
+      return null;
+    }
+
+    const hits = new Map<number, SearchResult>();
+    for (const result of pool) {
+      if (isAlcoholClassMismatch(abv, identityName, result)) continue;
+      if (
+        result.abv == null ||
+        !Number.isFinite(result.abv) ||
+        result.abv <= 0 ||
+        Math.abs(result.abv - abv) > ABV_TOLERANCE
+      ) continue;
+      const candClean = stripBreweryFromName(
+        baseNormalize(stripSearchNoise(result.beer_name)),
+        normalizeBrewery(result.brewery_name),
+      );
+      if (candClean !== `${ident.value} ale` && candClean !== `${ident.value} fruit ale`) continue;
+      hits.set(result.bid, result);
+    }
+    return hits.size === 1 ? [...hits.values()][0] : null;
+  };
   // Refinement of a refusal only: a matched outcome passes through untouched.
   const judge = (results: SearchResult[]): LookupOutcome | null => {
     const outcome = matchAgainst(results);
@@ -721,7 +843,10 @@ export async function lookupBeer(
     refusedStrictPools.push(...lastStrictPool);
     if (outcome?.kind !== 'not_found') return outcome;
     // Uniqueness is over every strict pool this lookup refused so far, not just this one.
-    const rescued = colonPrefixRescue(refusedStrictPools) ?? movedLetterRescue(refusedStrictPools);
+    const rescued =
+      colonPrefixRescue(refusedStrictPools) ??
+      movedLetterRescue(refusedStrictPools) ??
+      styleAleSuffixRescue(refusedStrictPools);
     if (!rescued) return outcome;
     rescueDecided = true;
     return { kind: 'matched', result: rescued };
@@ -739,27 +864,61 @@ export async function lookupBeer(
     // `different` never; `number-fallback` (a number only Untappd writes) only when no better tier of its series —
     // otherwise the search could pick `Juicy Trap #20` where the matcher takes `Juicy Trap`, and merge memory
     // would keep the search's choice. The unfiltered list stays in seenCandidates as triage evidence.
-    const judged = unfiltered.map((result) => ({
-      result, identity: digitIdentity(inputDigits, readNameDigits(result.beer_name), {
+    // #1064: evaluate styleGate BEFORE the alcohol-class filter so an incompatible-style
+    // 0.5% candidate still records style contradiction and requires surviving style-less hits to confirm.
+    const styleGate = styleGateFor(identityName, args.brewery);
+    const seriesKey = (r: SearchResult) =>
+      stripBreweryFromName(normalizeName(r.beer_name), normalizeBrewery(r.brewery_name));
+    const judgedAll = unfiltered.map((result) => ({
+      result,
+      identity: digitIdentity(inputDigits, readNameDigits(result.beer_name), {
         input: inputContext,
         candidate: { name: result.beer_name, style: result.style, brewery: result.brewery_name },
       }),
+      styleOk: styleGate.keep(result.beer_name, result.brewery_name),
+      alcoholMismatch: isAlcoholClassMismatch(abv, identityName, result),
     }));
+    const strictHadAlcoholMismatch = judgedAll.some(
+      (j) =>
+        j.alcoholMismatch &&
+        j.styleOk &&
+        j.identity !== 'different' &&
+        breweryAliasesMatch(breweryAliases(j.result.brewery_name), inputBreweryAliases),
+    );
+    const alcoholRejectedBetterSeries = judgedAll.filter(
+      (j) => j.alcoholMismatch && (j.identity === 'same' || j.identity === 'year-fallback'),
+    );
+    const hasAlcoholRejectedSameSeries = (r: SearchResult) =>
+      alcoholRejectedBetterSeries.some(
+        (b) =>
+          seriesKey(b.result) === seriesKey(r) &&
+          breweryAliasesMatch(breweryAliases(b.result.brewery_name), breweryAliases(r.brewery_name)),
+      );
+    const judged = judgedAll.filter((j) => !j.alcoholMismatch);
     // A `number-fallback` hit is dropped only when a better-tier hit of the SAME SERIES is present — the same
     // digit-free name at a matching candidate brewery (`Juicy Trap` beside `Juicy Trap #20`). Another brewery's
     // beer of the same name, or an unrelated unnumbered beer, is not a better version of this one and must not push
     // it out (PR #662 AI review, rounds 1–3).
     // The candidate's own brewery is stripped from its name first: Untappd sometimes writes it into the beer name
     // (`TankBusters.Co Few More Beer`), and the later stages strip it too (PR #662 AI review, round 4).
-    const seriesKey = (r: SearchResult) =>
-      stripBreweryFromName(normalizeName(r.beer_name), normalizeBrewery(r.brewery_name));
     const betterSeries = judged.filter((j) => j.identity === 'same' || j.identity === 'year-fallback');
     const hasBetterOfSameSeries = (r: SearchResult) =>
       betterSeries.some((b) =>
         seriesKey(b.result) === seriesKey(r) &&
         breweryAliasesMatch(breweryAliases(b.result.brewery_name), breweryAliases(r.brewery_name)));
     const results = judged
-      .filter((j) => j.identity !== 'different' && !(j.identity === 'number-fallback' && hasBetterOfSameSeries(j.result)))
+      .filter(
+        (j) =>
+          j.identity !== 'different' &&
+          !(j.identity === 'number-fallback' && hasBetterOfSameSeries(j.result)) &&
+          !(
+            j.identity === 'number-fallback' &&
+            hasAlcoholRejectedSameSeries(j.result) &&
+            isDescriptorAbvMismatch(abv, j.result.abv)
+          ) &&
+          j.styleOk,
+      )
+      .filter((j) => !styleGate.vetoed || styleGate.confirms(j.result.beer_name, j.result.brewery_name))
       .map((j) => j.result);
     const isCollabSideBrewery = (side: string, candBrewery: string[]): boolean => {
       const sideNorm = normalizeBrewery(side);
@@ -929,18 +1088,38 @@ export async function lookupBeer(
     // permits small edit-distance drift per token, and allows candidate-side suffixes,
     // but never upgrades relaxed brewery hits to approximate matches.
     if (strictPool.length > 0) {
+      const inputBreweryNorm = normalizeBrewery(brewery);
+      const inputBreweryTokenSet = new Set(
+        [inputBreweryNorm, ...inputBreweryAliases].flatMap((alias) => alias.split(' ').filter(Boolean)),
+      );
+      const confirmedBrandAliasesFor = (cand: SearchResult): string[] => {
+        if (normalizeBrewery(cand.brewery_name) === inputBreweryNorm) return [];
+        return breweryAliases(cand.brewery_name).filter((alias) => {
+          const tokens = alias.split(' ').filter(Boolean);
+          return tokens.length > 0 && tokens.every((token) => inputBreweryTokenSet.has(token));
+        });
+      };
       const nearMatches = strictPool
-        .flatMap((result) =>
-          targetNames.flatMap((targetName) => {
+        .flatMap((result) => {
+          const confirmedAliases = confirmedBrandAliasesFor(result);
+          return targetNames.flatMap((targetName) => {
             if (targetName.exactOnly) return [];
             const score =
               (identityAllowsApprox(targetName, candIdent(result), abv, result.abv)
-                ? nearNameScore(targetName.value, result, strictPool.length === 1)
+                ? nearNameScore(
+                    targetName.value,
+                    result,
+                    strictPool.length === 1 && !strictHadAlcoholMismatch,
+                    confirmedAliases,
+                    isCiderCandidate(result, args.style, brewery),
+                  )
                 : null) ??
-              swappedBrandNameScore(targetName.value, inputBreweryAliases, result);
+              (!isDescriptorAbvMismatch(abv, result.abv)
+                ? swappedBrandNameScore(targetName.value, inputBreweryAliases, result)
+                : null);
             return score == null ? [] : [{ result, score }];
-          }),
-        );
+          });
+        });
       if (nearMatches.length > 0) {
         const nearHit = pickScoredCandidate(nearMatches, abv);
         if (nearHit) return { kind: 'matched', result: nearHit };
@@ -1196,8 +1375,48 @@ export async function lookupBeer(
     }
   }
 
+  // #732: a curated series banner in a brewery part (`Pinta Miesiaca Listopad Brewery`) zeroes the query.
+  // Only after the whole ladder found NOTHING, before the name retries, and never inside them (they
+  // recurse with a flag set), so the brand query is tried once and beers that find anything are untouched.
+  // The brewery gate still judges against the raw input brewery. Candidates this rung saw and refused are
+  // counted apart (bannerSeen): they are triage evidence, but they must not switch off the name retries
+  // below, which ran on these inputs before the rung existed.
+  let bannerSeen = 0;
+  if (!headRetried && !descriptorRetried && seenCandidates.length === 0) {
+    for (const part of parts) {
+      const brand = seriesBannerBrand(part);
+      if (brand === null) continue;
+      const query = searchQueryLadder(brand, name)[0];
+      if (triedQueries.has(query)) continue;
+      triedQueries.add(query);
+      triedUrls.push(buildSearchUrl(query));
+      let results: SearchResult[];
+      try {
+        results = await args.search.search(query);
+      } catch (error) {
+        if (error instanceof HttpError && isBlockStatus(error.status)) {
+          return { kind: 'blocked', searchUrl: buildSearchUrl(query) };
+        }
+        return { kind: 'transient', error };
+      }
+      seenCandidates.push(...results);
+      bannerSeen += results.length;
+      if (results.length === 0) continue;
+      const outcome = judge(results);
+      // The brand query is wider than the tap's own: the same alcohol-class and ABV guards as #664/#353.
+      if (outcome?.kind === 'matched' && (
+        isAlcoholClassMismatch(abv, identityName, outcome.result)
+        || isDescriptorAbvMismatch(abv, outcome.result.abv)
+      )) continue;
+      // A terminal not_found is an unresolved tie between candidates of this beer: it ends the lookup, as in
+      // the ladder above and in #664 — a shorter retry query must not pick one side of a tie nothing resolved.
+      if (outcome) return outcome;
+    }
+  }
+  const nothingFound = () => seenCandidates.length === bannerSeen;
+
   // #664: shorten only the query. This invocation's matchAgainst closure retains the full input.
-  const seriesHead = !headRetried && !descriptorRetried && seenCandidates.length === 0
+  const seriesHead = !headRetried && !descriptorRetried && nothingFound()
     ? numberedSeriesHead(name, brewery) : null;
   if (seriesHead) {
     for (const part of parts) {
@@ -1229,7 +1448,7 @@ export async function lookupBeer(
   // If the name has a comma/#N flavour-list tail, retry the WHOLE lookup once with the head only,
   // so the tail cannot AND-zero the Algolia search. Matching then evaluates the head (brewery gate
   // unchanged) — this is what lets a short Untappd name match. Single retry (headRetried guard).
-  if (!hasExplicitSeriesMarker && !headRetried && seenCandidates.length === 0) {
+  if (!hasExplicitSeriesMarker && !headRetried && nothingFound()) {
     const head = headBeforeTail(name);
     if (head) {
       const retry = await lookupBeer({ ...args, name: head }, true, descriptorRetried, inputDigits, identityName);
@@ -1247,7 +1466,7 @@ export async function lookupBeer(
   // #353 fallback: the search returned zero candidates across every brewery part due to
   // trailing style descriptors or packaging/format tokens over-constraining Algolia's AND-query.
   // Retry once with descriptors/packaging stripped, protected by alcohol-class and ABV guards.
-  if (!hasExplicitSeriesMarker && !descriptorRetried && seenCandidates.length === 0) {
+  if (!hasExplicitSeriesMarker && !descriptorRetried && nothingFound()) {
     const stripped = stripDescriptorAndPackaging(name);
     if (stripped) {
       const retry = await lookupBeer({ ...args, name: stripped }, headRetried, true, inputDigits, identityName);
@@ -1277,6 +1496,10 @@ export async function lookupBeer(
 
   // #746 / #659: every search attempt ended without a match (matchAgainst returned null). Same refinement
   // as in judge(), over all strict pools this lookup refused.
-  const rescued = rescueDecided ? null : (colonPrefixRescue(refusedStrictPools) ?? movedLetterRescue(refusedStrictPools));
+  const rescued = rescueDecided
+    ? null
+    : (colonPrefixRescue(refusedStrictPools) ??
+      movedLetterRescue(refusedStrictPools) ??
+      styleAleSuffixRescue(refusedStrictPools));
   return rescued ? { kind: 'matched', result: rescued } : notFound();
 }

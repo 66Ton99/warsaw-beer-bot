@@ -128,8 +128,13 @@ remap its rows in the same change:
 
 ```
 sudo -u warsaw-beer-bot bash -lc "sqlite3 /var/lib/warsaw-beer-bot/bot.db \
-  \"UPDATE enrich_failures SET issue_number = <sub> WHERE beer_id IN (<ids>)\""
+  \"UPDATE enrich_failures SET issue_number = <sub>, unrescued_at = NULL, unrescued_issue = NULL WHERE beer_id IN (<ids>)\""
 ```
+
+The same `UPDATE` clears the `unrescued` marker: the marker names a (verdict, issue) pair, and the
+probe (`probeIssueRows`) skips any marked row whichever issue marked it — left in place, the row would
+never be probed under its new issue and would block that issue's closeout. Since the triage fixer
+applies its own verdicts (stage 3a), markers appear after every fix.
 
 Move only the rows the sub-issue actually covers, one row at a time in judgement — never a blanket
 `WHERE issue_number = <parent>` sweep onto a single child. A row whose sub-issue you cannot name
@@ -138,6 +143,45 @@ against an unrelated issue's close.
 
 Leave `review_class` alone while remapping. The class says what kind of defect this is; the issue
 number says who fixes it. Changing both at once is how a verdict loses its evidence.
+
+The autonomous agent that fixes and decomposes these issues follows `docs/agent/triage-fixer.md`;
+it applies its own verdicts through the data-agent's `apply` (stage 3a) but does not remap rows, it
+only proposes the split in a comment.
+
+## Decisions by merge: a human decides, automation executes
+
+Design: `docs/superpowers/specs/2026-12/2026-12-05-agent-decisions-pin-design.md`. The owner keeps
+the *decision*, not the typing of commands on the host. Any operation that writes to production on
+an agent's behalf must reference a recorded approval, and the approval is **a merged PR and nothing
+else** — a closed PR, a reaction, a label or a comment is not consent; a comment means "do it
+differently". A curated pin travels as a file `decisions/<id>.json`: the PR that carries it carries
+nothing else, its description names the source beer with every tap spelling and the target beer,
+and after the merge the data-agent service executes it with `decide` once every detail still
+matches the current state. `decide` is called by the next run of the triage-fixer agent, and only
+for the agent's **own** merged decision PRs; a decision file someone else put on `main` (the owner
+or another session) is valid consent for the service, but nothing calls it: until that is built, a
+session with the service token runs `npm run -s data-agent -- decide --id <id>`
+(`docs/data-agent.md` §5.1), or the file stays unexecuted. `decisions/` holds at most one file per
+beer row (`decisions:lint`). A merged file is standing consent while it is on `main`: to revoke,
+undo the pin and delete the file by a PR of its own. When proposing a new automated operation that
+writes to production, do not say "leave it to a human" — design how it runs against a merged
+approval.
+
+The second kind of decision is a **remap** of `orphan-triage` rows (design:
+`docs/superpowers/specs/2026-12/2026-12-08-agent-decisions-remap-design.md`): a file
+`decisions/<date>-remap-<from>-<to>.json` names the rows (1–20) that move from issue `<from>` to the
+issue whose fix will rescue them. The triage-fixer agent proposes it when it decomposes an issue, and
+creates an empty child issue itself when no issue has the mechanism yet; `decide` moves the rows after
+the merge, all or none, clearing the `unrescued` marker and never touching `review_class` — the same
+rules as the manual recipe in `CLAUDE.md` ("Декомпозиція `orphan-triage` issue"), which stays for moves
+a human makes. `decisions:lint` allows one remap per row and source issue and no cycle of remaps for a
+row: a reverse remap deletes the forward file, which would otherwise move the row back as standing
+consent.
+
+By hand, `npm run pin-match` runs only as the bot's user from the deployed checkout
+(`sudo -n -u warsaw-beer-bot bash -lc "cd /opt/warsaw-beer-bot && npm run pin-match -- …"`): the
+operator cannot read `/etc/warsaw-beer-bot/.env`, so from one's own checkout the command dies in
+`loadEnv`.
 
 ---
 
@@ -482,11 +526,28 @@ at the repository root; read their values there.
    - Cover boundaries, empty inputs and errors, not only the happy path.
    - Do not compute the expected value by repeating production logic in the test.
 
+<!-- detent:run constitution begin -->
 6. **The reviewer is not the author.** Before a PR, and before a spec goes to the owner, a model
-   of another family reviews it through `npx -y @ysilvestrov/detent cross-review`. The protocol is
-   in the `detent-cross-review` skill. The review in CI (`detent pr-review`) complements
-   `cross-review` and does not replace it; the rule of another family applies only to
-   `cross-review`.
+   of another family reviews it. In Codex, use `cross_review` on server `detent`: spec arguments
+   `{author:"codex",kind:"spec",path,revision:"HEAD"}`; code arguments
+   `{author:"codex",kind:"code",base,head:"HEAD"}`, with base defaulting to `baseBranch` in `detent.json`.
+   Use requested refs unchanged in Codex MCP arguments: a requested spec commit goes in `revision`, and requested code refs go in `base` and `head`. Only unspecified revision/head default to `HEAD`; unspecified base defaults to `baseBranch` from `detent.json`. These examples are defaults, not fixed refs.
+   Codex CLI, Desktop, and IDE use the shared project MCP grant. Call the tool when available.
+   If the tool is missing, pause the review. Have the operator run setup in this checkout with
+   `detent install --agents --hosts codex-cli` for CLI or
+   `detent install --agents --hosts codex-desktop` for Desktop. For IDE, use one of those supported
+   setup routes for the shared project grant. The readiness target covers the selected CLI or Desktop
+   context. IDE readiness remains unverified. After successful setup, refresh the requesting client:
+   start a new Codex session in the same checkout. If the tool is still missing, report that it is
+   unavailable. If access is denied, respect the host decision and report the reason to the operator.
+   In both cases, leave the review pending. No shell fallback (including Node or npx) and no automatic
+   paid retry.
+   Take the marker and report from the completed response.
+   In Antigravity, use `npx -y @ysilvestrov/detent cross-review --author <id>` (add
+   `--spec <file>` for a spec), --author agy on Gemini or --author claude on Claude.
+   The protocol is in `detent-cross-review`. CI's `detent pr-review` complements this review;
+   the rule of another family applies only to cross-review.
+<!-- detent:run constitution end -->
 
 7. **Superpowers overrides** (apply only when Superpowers is installed). They name behaviour, not
    branch names inside those skills, because branch names change between releases. These
@@ -501,7 +562,7 @@ at the repository root; read their values there.
      - Sizing is the estimate game of `detent-design-spec`, not the author naming a size: the
        question that ends your first message is the owner's size (XS–XL), and yours comes only
        after an approach is picked.
-     - Before the owner sees a spec: builder check, then `cross-review --spec`. The builder is of
+     - Before the owner sees a spec: builder check, then spec review per `detent-cross-review`. The builder is of
        your family and is not the reviewer of rule 6; its questions only the owner can answer go
        into the spec's questions for the owner, not a separate round. More than three such
        questions means the spec is not ready: ask them in one message before the cross-review.
@@ -517,7 +578,7 @@ at the repository root; read their values there.
      the run: it is an amendment that returns the spec for approval. Never delete the plan's
      workspace; rule 8 applies.
    - `superpowers:finishing-a-development-branch`: do not ask for the base branch: rebase on
-     `baseBranch`, run the gate, run `cross-review`, then open the PR by default, without asking,
+     `baseBranch`, run the gate, run the PR review per `detent-cross-review`, then open the PR by default, without asking,
      against the branch `baseBranch` names (without the remote). Only a human merges.
 
 8. **Deletion.** Never type a recursive delete as a command (`rm -r…`, `Remove-Item -Recurse`,
